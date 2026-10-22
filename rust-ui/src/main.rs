@@ -1,0 +1,184 @@
+extern crate gpui_kit as gpui;
+
+mod cli;
+
+use gpui_kit::*;
+use rtview_desktop::{
+    app::{Desktop, Import, Quit, ClosePatient, Reset, View2D, View3D, ViewDvh},
+    menus,
+    settings,
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let options = match cli::parse(&args, settings::load()) {
+        Ok(cli::Action::Help(lang)) => {
+            println!("{}", cli::help(lang));
+            return;
+        }
+        Ok(cli::Action::Run(options)) => options,
+        Err(error) => usage_error(&error.message),
+    };
+    let cli::Options {
+        lang,
+        explicit_lang,
+        demo,
+        folder,
+        smoke_dir,
+        smoke_cache_repeats,
+    } = options;
+    if let Some(directory) = &smoke_dir {
+        let empty = std::fs::read_dir(directory)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            usage_error(cli::text(
+                lang,
+                "冒烟输出必须是已存在的空目录；不会覆盖已有文件",
+                "Smoke output must be an existing empty directory; existing files will not be overwritten",
+            ));
+        }
+    }
+    let smoke_success = Arc::new(AtomicBool::new(smoke_dir.is_none()));
+    let success = smoke_success.clone();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            cx.bind_keys([
+                KeyBinding::new("cmd-o", Import, None),
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-shift-w", ClosePatient, None),
+                KeyBinding::new("cmd-1", View2D, None),
+                KeyBinding::new("cmd-2", View3D, None),
+                KeyBinding::new("cmd-3", ViewDvh, None),
+                KeyBinding::new("cmd-0", Reset, None),
+            ]);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("RTView-Hybrid · Rust + GPUI".into()),
+                    ..Default::default()
+                }),
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1400.), px(900.)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+            let (main_window, desktop) = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = Desktop::new(window, cx, demo, folder);
+                    view.set_initial_language(lang);
+                    view
+                })
+            })
+            .unwrap_or_else(|error| {
+                eprintln!("{}: {error}", cli::text(
+                    lang,
+                    "无法打开桌面窗口",
+                    "Failed to open desktop window",
+                ));
+                std::process::exit(1);
+            });
+            menus::install(&desktop, main_window, cx);
+            // 仅在参数校验通过且原生窗口打开后保存显式选择。
+            if explicit_lang {
+                if let Err(error) = settings::save(lang) {
+                    eprintln!("{}: {error}", cli::text(
+                        lang,
+                        "保存语言配置失败",
+                        "Failed to save language settings",
+                    ));
+                }
+            }
+            cx.on_window_closed(move |cx, id| {
+                if id == main_window.window_id() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.activate(true);
+            if let Some(directory) = smoke_dir {
+                cx.spawn(async move |cx| {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let mut stage = 0;
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        let result =
+                            desktop.update(cx, |view, cx| view.smoke_step(stage, &directory, cx));
+                        match result {
+                            Ok(true) => {
+                                if stage == 5 {
+                                    success.store(true, Ordering::Relaxed);
+                                    cx.update(|cx| cx.quit());
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(1500))
+                                    .await;
+                                #[cfg(feature = "visual-test")]
+                                if [0, 1, 3].contains(&stage) {
+                                    let captured = main_window.update(cx, |_, window, cx| {
+                                        window.draw(cx).clear(cx);
+                                        let image = window.render_to_image().map_err(|e| e.to_string())?;
+                                        let path = directory.join(format!("stage-{stage}.png"));
+                                        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| e.to_string())?;
+                                        image.write_to(&mut file, image::ImageFormat::Png).map_err(|e| e.to_string())
+                                    });
+                                    if !matches!(captured, Ok(Ok(()))) {
+                                        eprintln!("RTVIEW_SMOKE GPU_CAPTURE_FAILED stage={stage}: {captured:?}");
+                                        cx.update(|cx| cx.quit());
+                                        break;
+                                    }
+                                    println!("RTVIEW_SMOKE GPU_CAPTURED stage={stage}");
+                                }
+                                if stage == 0 {
+                                    for _ in 0..smoke_cache_repeats {
+                                        let repeated = desktop.update(cx, |view, cx| {
+                                            view.smoke_repeat_slices(cx)
+                                        });
+                                        if !repeated {
+                                            eprintln!("RTVIEW_SMOKE CACHE_PROBE_FAILED");
+                                            cx.update(|cx| cx.quit());
+                                            return;
+                                        }
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(100))
+                                            .await;
+                                    }
+                                }
+                                stage += 1;
+                            }
+                            Ok(false) if Instant::now() < deadline => {}
+                            other => {
+                                eprintln!("RTVIEW_SMOKE FAILED stage={stage}: {other:?}");
+                                cx.update(|cx| cx.quit());
+                                break;
+                            }
+                        }
+                    }
+                })
+                .detach();
+            }
+        });
+    if !smoke_success.load(Ordering::Relaxed) {
+        std::process::exit(1);
+    }
+}
+
+fn usage_error(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(2);
+}

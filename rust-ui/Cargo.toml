@@ -1,0 +1,33 @@
+[package]
+name = "rtview-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+visual-test = ["gpui-kit/test-support", "image/png"]
+metal-poc = ["dep:metal", "dep:objc"]
+
+[dependencies]
+rtview-core = { path = "../rust-core" }
+gpui-kit = "=0.7.3"
+image = { version = "0.25", default-features = false }
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.7.3", features = ["test-support"] }
+ndarray = "0.15"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { version = "=0.33.0", optional = true }
+objc = { version = "0.2", optional = true }
+
+[[example]]
+name = "metal_wwl"
+required-features = ["metal-poc"]
+
+[[example]]
+name = "metal_dvh"
+required-features = ["metal-poc"]

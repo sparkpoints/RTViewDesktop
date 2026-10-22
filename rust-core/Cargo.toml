@@ -1,0 +1,10 @@
+[package]
+name = "rtview-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dicom = "0.9.1"
+ndarray = "0.15"
+walkdir = "2"
+sha2 = "0.10"

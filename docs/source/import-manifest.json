@@ -1,0 +1,354 @@
+{
+  "source_commit": "f22c738ccb0be2902206ba8ae0381a200eddf95d",
+  "source_branch": "gui",
+  "working_tree_changes": [
+    "updat.md"
+  ],
+  "files": [
+    {
+      "path": ".gitignore",
+      "sha256": "9ecfdafa56490930be1a00d5a67a40e361c999322a1f3f3465b6eda53cc326ac",
+      "mode": "0o644"
+    },
+    {
+      "path": "Cargo.lock",
+      "sha256": "ccc446062fc31806d30421b85279ac2f24bac8e3f0579db1bb28afbfd8dcd766",
+      "mode": "0o644"
+    },
+    {
+      "path": "Cargo.toml",
+      "sha256": "1f396114a8cb7bbac8a3d62c5dc4fbda51650fdb0f265c7de5e5a7e96e3e5021",
+      "mode": "0o644"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "282b60c06773276d0b327c7130e280d6745b7d5db167788e2855b83efef8f11b",
+      "mode": "0o644"
+    },
+    {
+      "path": "README.md",
+      "sha256": "7735f573bf3c9cd550e31c4611c649a672ddcffe4f2719922b4bf58e838cd188",
+      "mode": "0o644"
+    },
+    {
+      "path": "RTVH.sln",
+      "sha256": "34eeaaffec2a4777712ea052990302be3e5c0c5e17efd3bc7b8c9e483a3d4908",
+      "mode": "0o644"
+    },
+    {
+      "path": "RUN.md",
+      "sha256": "34f1ff2f9fa1f166a43b2eec0bbfc3193f411b1434b56ead6b8468371af010e5",
+      "mode": "0o644"
+    },
+    {
+      "path": "TASKS.md",
+      "sha256": "2d25efd0f0d858405dbee8776bf87d939570d22d81ff4cbb32f92d52205e188b",
+      "mode": "0o644"
+    },
+    {
+      "path": "assets/icon.ico",
+      "sha256": "d36c747fe8bb8984836de76b4e4969c348c578d25f68a3fc083b9c03ad6e9fd5",
+      "mode": "0o644"
+    },
+    {
+      "path": "assets/icon.png",
+      "sha256": "19bbbb69ad25fa83cd6bdf99f6c69237a7a69ec06561a63b8e1071bbc80b84e6",
+      "mode": "0o644"
+    },
+    {
+      "path": "build.md",
+      "sha256": "8687366b5f581febcfcec194a8e179116a2a2ac6496682ec237b5754a56c677b",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/App.axaml",
+      "sha256": "832b3a629b637c427031e8495b1d44ca3848c83ade5315e5a5f16ebe82ae5794",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/App.axaml.cs",
+      "sha256": "97bb4cb0f0c67bd7dd1e79f2d52202b3e3e2c889ed0f7738f13d835d83d07e4e",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/Assets/app.jpg",
+      "sha256": "52a241ed7c0d7696d094970dd720414b488c604cecfe09f95f4455929cb27cec",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/Assets/icon.ico",
+      "sha256": "d36c747fe8bb8984836de76b4e4969c348c578d25f68a3fc083b9c03ad6e9fd5",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/Assets/icon.png",
+      "sha256": "19bbbb69ad25fa83cd6bdf99f6c69237a7a69ec06561a63b8e1071bbc80b84e6",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/Program.cs",
+      "sha256": "251abc4ebe3d6f3ed483cdb570f47e1021b9c790437d54e58492e58f87ed41e8",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/RTView.UI.csproj",
+      "sha256": "e253fbc075efe76aacc4b398f079906aae8896e4100f1696c0797e024e3e48d5",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/Views/DvhStatsWindow.axaml",
+      "sha256": "cd174a1bf470caa76a238469bdff03ac267f6ea5973dec645003ad1d265ec5d2",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/Views/DvhStatsWindow.axaml.cs",
+      "sha256": "1b8a7dbe4b083bd4c01be5bd8abf368893b0c490903ba9ae4f71a65a5e83f230",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/Views/MainWindow.axaml",
+      "sha256": "82b8599fb9b6476dd1ec866e5ad83c0a2950a1b350f6b7cb8c0ecc912f19a7a6",
+      "mode": "0o644"
+    },
+    {
+      "path": "csharp-ui/RTView.UI/Views/MainWindow.axaml.cs",
+      "sha256": "319a801df92f04231d8600db1da9aa14b84b27123ffbe321cc42ab44bf1c7ca5",
+      "mode": "0o644"
+    },
+    {
+      "path": "design/app.jpg",
+      "sha256": "12a0489aefad67235e1fdc3de467b28f84e1349c162614c18879950425ca53df",
+      "mode": "0o644"
+    },
+    {
+      "path": "design/dose.jpg",
+      "sha256": "a2781b4665e5b874a8e50f460aa8bad0601ab8c23880fd38e7cd1f7cdfa55fbc",
+      "mode": "0o644"
+    },
+    {
+      "path": "design/roi_list_icon.png",
+      "sha256": "a1fc0caed353531511b7ba3c941cccd643da238940329fb06d948d2b5d4f0ce4",
+      "mode": "0o644"
+    },
+    {
+      "path": "design/rois.jpg",
+      "sha256": "91bc3ae69b7e4f05d6d4b5e8123158fe2cc89e927a9b1a5c9e9acdbb6796c71e",
+      "mode": "0o644"
+    },
+    {
+      "path": "optiGUI-vs-legacy.md",
+      "sha256": "98bb64203a1b51c535906d64c225d65dbc7d828069f5c76695342bb96f416c66",
+      "mode": "0o644"
+    },
+    {
+      "path": "optiGUI.md",
+      "sha256": "23fed43b53ea443bfa23f5f737f05cba898eb58d875232cf632a8a53a6c08f59",
+      "mode": "0o644"
+    },
+    {
+      "path": "package-lock.json",
+      "sha256": "6f70e034e7e0b4f7c5eab1ab85d32183bb3ff7531174e44ab8275d002f9a819b",
+      "mode": "0o644"
+    },
+    {
+      "path": "package.json",
+      "sha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+      "mode": "0o644"
+    },
+    {
+      "path": "proto/rtview.proto",
+      "sha256": "ea7e63ce485bb7fb6da46b4b126db6eba9b7f8edde4cd50288485c43d9b381d8",
+      "mode": "0o644"
+    },
+    {
+      "path": "run-gui.sh",
+      "sha256": "67f68c77e5fe32114471bcc0b95df602adb22b79ae973c5e7ccf61f202db86b4",
+      "mode": "0o755"
+    },
+    {
+      "path": "run-legacy-gui.sh",
+      "sha256": "53b5605b16b8cafeace0574484b01c6e15ced0a7dd099e0865e7047ba7549bdf",
+      "mode": "0o755"
+    },
+    {
+      "path": "run-server.sh",
+      "sha256": "06ed9ba910f025bde16ec960dbe77c1e68058b87cf8a38c3d037c44494f97ecd",
+      "mode": "0o755"
+    },
+    {
+      "path": "rust-core/Cargo.toml",
+      "sha256": "6e66e241eb16b474ef60ae38f345aad973930126b8d2fa8dc2eb63779635665d",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/examples/benchmark.rs",
+      "sha256": "ae41ed022c8c36eb0b00d2935c984402551174decda8c5941c02465cf830dd6a",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/src/dicom_parser.rs",
+      "sha256": "16112a6646161a26f7fbb26f616b3e50b3540510ec54e08741ca7a9fda425c58",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/src/dvh_calculator.rs",
+      "sha256": "6bbf96ea24d01b52ce601da44e2b4c8761297094102bc2b390183d932b26d591",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/src/dvh_stats.rs",
+      "sha256": "c5611c6367ff3872c73cfcf6927489800037e00a9ecab4a293dfdb317be820fc",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/src/export.rs",
+      "sha256": "cf4849786e38062260d9d0ca36df34ae77843db1d9f1ea27c2501005b1d76551",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/src/lib.rs",
+      "sha256": "c8eb1940a1d110c4f1332e92980f709c015c7ef6d60a74b3309ac04525447134",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/src/marching_squares.rs",
+      "sha256": "f995371a4eed8b265c3ede4bfda29e0988a9ae4ba2c1b564f86906bf3dc31a6e",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/src/mesh_generator.rs",
+      "sha256": "557db5debe08185f4747f843fa6fbbe9d9ab336b902c554fb3d13f3a83a3aa18",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/src/parser_tests.rs",
+      "sha256": "59159bf12be84a63e11c92cbedfd8f00d529db6011372b63fef9aa61bd6f6555",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/src/session.rs",
+      "sha256": "b95cce3950b5900b68ce2e13f125443c7c8098043593d339cbde5fa560081ef7",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/src/slice.rs",
+      "sha256": "92e54da00d80481d26d1f09caf21ed35692328259887486f427d720f733cbba2",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/tests/dicom_fixture.rs",
+      "sha256": "0d75816f9c8ed553afdd302aaa4658775dbe6545558e8d2c88dd55d3279a9025",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-core/tests/regression.rs",
+      "sha256": "c9b031409d11a93d459082e4380e39d086cc061adea92a107fbf28790ec9fa8c",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-grpc/Cargo.toml",
+      "sha256": "3a63a53c6a0af03bf55e24e70d4ca08d5405d0ed5000d769d30cfa0667780319",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-grpc/build.rs",
+      "sha256": "34e4b05ea521c8d9d2d4d35c6c770f5ab09e5d1c7babb2af1bd35f6c79f9c9a8",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-grpc/src/main.rs",
+      "sha256": "231b83970282ce619fea02c90f3dddc031c2da1940a8e57fe2f86de280eb7d38",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-grpc/src/proto.rs",
+      "sha256": "b1f93b9471603b0320d84a3f266581b7b95abb4cb9f4cc3dcbdc874e00bf1aa2",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-grpc/src/server.rs",
+      "sha256": "4f35109b6f9304e9c195a7a934071d36bb9c487e37f7a40ac7962e0ab7ab18ed",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-grpc/src/server_tests.rs",
+      "sha256": "76dafd4d140ff8ece5482673c0c563bf02dc7032b07e5bcffa39c2f4718ae9c7",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/Cargo.toml",
+      "sha256": "034feb79c7710acdcb5ae58794c3263ba6e6f0137cccb403fed0ed181f35ca64",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/app.rs",
+      "sha256": "823936ac1ad09f91917479766cfcdf91634a6d947cc477062353d773227fc9b7",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/app_tests.rs",
+      "sha256": "e8a890875094acc386dd0e16639f7f8f85d9607d7d2444bd3bc1129cab7833b7",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/cache.rs",
+      "sha256": "94208bdf8d3246e4aa0a0964143840c8e2bfaecc066247a2b3fb83ce9fba8488",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/camera.rs",
+      "sha256": "4c1b4e748b89661810f363b45b2d93c9577a52eb50757e80612764e38b9dc87b",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/draw.rs",
+      "sha256": "0a8f1163b9880737bf3350c1d9fbda4b54bf5368ca2c75418a722ced7574805a",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/isodose.rs",
+      "sha256": "53290aeecd46fadeb7a9f630a1638be8f6d2a6f7f4edb9047425524883eab98a",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/lib.rs",
+      "sha256": "d452db32fe2fee46575e4b4dc7b5ee04c6e4ab3d76bdbf6f6be96e50b2e7af42",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/main.rs",
+      "sha256": "1af4e197ebb35eb69a20b7490032ed6461a7119baf4ea6bb52ba7ea940b9512d",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/plot.rs",
+      "sha256": "7b60eb4f043569eeacbcbc25690c736e1d7a764f5a1e7d4fa6a181d3d326af6d",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/tasks.rs",
+      "sha256": "f951a8fba22ccf24aea5aeed1c5a85f324b84b0afde3314075d2766fc97c5aae",
+      "mode": "0o644"
+    },
+    {
+      "path": "rust-ui/src/view_math.rs",
+      "sha256": "4631d55268422f15c0a898d1ab985f2cea36212d413c2bafa8ca37c0fdca4073",
+      "mode": "0o644"
+    },
+    {
+      "path": "scripts/gen_icon.py",
+      "sha256": "034b7eacd3e80e9d12121667ab5aa112e7dbe93dd4a3cef8b65324973d79b360",
+      "mode": "0o755"
+    },
+    {
+      "path": "scripts/make_app.sh",
+      "sha256": "b765280e976c7288e5f980e715fc86082cf3955d0d28e0dae5e0f8e81e052f11",
+      "mode": "0o755"
+    },
+    {
+      "path": "updat.md",
+      "sha256": "1517f3c63b6ed71a2b3a5a89fbe61a9247ac32a62aa6adcc04dea7d298e9befe",
+      "mode": "0o644"
+    }
+  ]
+}

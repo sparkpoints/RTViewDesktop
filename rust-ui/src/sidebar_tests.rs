@@ -1,0 +1,541 @@
+use super::{Desktop, Event, RoiView, loaded};
+use crate::{
+    lang::{Lang, strings},
+    workspace::{SidebarTab, ViewerLayout as Mode},
+};
+use gpui_kit::{
+    AnyWindowHandle, AppContext, Bounds, Entity, Point, ScrollDelta, TestAppContext, WindowBounds,
+    WindowOptions, point, px, size,
+    test::TestWindowExt,
+};
+use rtview_core::{RoiId, StudySession};
+use std::{collections::HashSet, sync::{Arc, atomic::AtomicBool}};
+
+fn setup_sidebar(cx: &mut TestAppContext, demo: bool) -> (AnyWindowHandle, Entity<Desktop>) {
+    let (handle, desktop) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Point::default(), size(px(1400.), px(900.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| cx.new(|cx| Desktop::new(window, cx, false, None)),
+        ).unwrap()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            // 只验证合成数据的 UI 回调，不启动工作线程或访问外部目录。
+            view.pool.close();
+            if demo {
+                let ticket = view.requests.start(0);
+                let study = loaded(StudySession::demo(), &AtomicBool::new(false)).unwrap();
+                view.receive(Event::Loaded(ticket, Ok(study)), cx);
+            }
+            view.workspace.set_layout(Mode::AxialFocus);
+            cx.notify();
+        });
+        window.render_frame(cx);
+    }).unwrap();
+    (handle, desktop)
+}
+
+#[::core::prelude::v1::test]
+fn sidebar_catalog_and_pending_title_keep_two_distinct_entries_and_arguments() {
+    assert_eq!(SidebarTab::ALL.len(), 2);
+    assert_eq!(SidebarTab::ALL[0], (SidebarTab::DisplaySet, "sidebar-display", "患者"));
+    assert_eq!(SidebarTab::ALL[1].0, SidebarTab::DoseLevels);
+    let ids: HashSet<_> = SidebarTab::ALL.iter().map(|(_, id, _)| *id).collect();
+    assert_eq!(ids, HashSet::from(["sidebar-display", "sidebar-dose"]));
+    for lang in [Lang::Cn, Lang::En] {
+        let labels = strings(lang);
+        let title = labels.format("image_pending_title", &[
+            labels.axes()[0].into(), "3".into(), "7".into(), labels.text("更新中").into(),
+        ]);
+        assert!(title.contains(labels.axes()[0]));
+        assert!(title.contains('3') && title.contains('7'));
+        assert!(title.contains(labels.text("更新中")));
+        let counts = labels.format("roi_count", &["12".into(), "4".into()]);
+        assert!(counts.contains("12") && counts.contains('4'));
+    }
+}
+
+#[gpui_kit::test]
+fn patient_sidebar_roi_image_column_keeps_default_visibility_and_shared_scroll(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            assert!(view.rois.iter().all(|roi| roi.visible == [false; 3] && !roi.dvh_selected));
+            let struct_uid = view.rois[0].id.struct_uid.clone();
+            for number in 1000..1040 {
+                view.rois.push(RoiView {
+                    id: RoiId { struct_uid: struct_uid.clone(), number },
+                    name: format!("UI-only fixture {number}"),
+                    color: [120, 160, 200], visible: [false; 3], dvh_selected: false, picker: None,
+                });
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let data = desktop.read(cx).data.as_ref().unwrap().clone();
+        window.click("sidebar-display", cx);
+        assert_eq!(desktop.read(cx).workspace.sidebar_tab, SidebarTab::DisplaySet);
+        assert!(window.find("sidebar-display-view").visible());
+        assert!(window.find("patient-info").visible());
+        for id in ["roi-filter-all", "roi-filter-unassigned", "roi-group-unassigned", "roi-group-unassigned-0"] {
+            assert!(window.try_find(id).is_none());
+        }
+        let sections = ["patient-ct", "patient-plan", "patient-dose", "patient-rs"]
+            .map(|id| window.find(id).bounds().origin.y);
+        assert!(sections.windows(2).all(|pair| pair[0] < pair[1]));
+        for id in ["sidebar-patient", "sidebar-roi", "sidebar-patient-view", "sidebar-roi-view"] {
+            assert!(window.try_find(id).is_none());
+        }
+        if !window.find("roi-0-0").visible() {
+            window.scroll("sidebar", ScrollDelta::Pixels(point(px(0.), px(-200.))), cx);
+        }
+        assert_eq!(window.find("roi-0-0").checked(), Some(false));
+        let cell = window.find("roi-0-0").bounds();
+        assert!(cell.origin.x < window.find("roi-select-0").bounds().origin.x);
+        assert_eq!(cell.origin.x, window.find("all-0").bounds().origin.x);
+        for column in 1..3 {
+            assert!(window.try_find(format!("roi-0-{column}")).is_none());
+            assert!(window.try_find(format!("all-{column}")).is_none());
+        }
+        window.click("roi-0-0", cx);
+        assert_eq!(desktop.read(cx).rois[0].visible, [true, false, false]);
+        assert!(Arc::ptr_eq(desktop.read(cx).data.as_ref().unwrap(), &data));
+        let header = window.find("roi-table-header").bounds();
+        let first = window.find("roi-select-0").bounds();
+        window.scroll("sidebar", ScrollDelta::Pixels(point(px(0.), px(-500.))), cx);
+        let scrolled_header = window.find("roi-table-header").bounds();
+        let scrolled_first = window.find("roi-select-0").bounds();
+        assert!(scrolled_header.origin.y < header.origin.y);
+        assert_eq!(scrolled_header.origin.y - header.origin.y, scrolled_first.origin.y - first.origin.y);
+        window.scroll("sidebar", ScrollDelta::Pixels(point(px(0.), px(500.))), cx);
+        assert!(window.find("all-0").visible());
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn tps_roi_context_adds_overlapping_3d_without_changing_dvh_or_images(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    let ticket = cx.update_window(handle, |_, window, cx| {
+        let ticket = desktop.update(cx, |view, cx| {
+            view.workspace.select(crate::workspace::WorkspaceTab::Structures);
+            view.workspace.sidebar_tab = SidebarTab::DisplaySet;
+            view.selected_roi = None;
+            view.rois[0].visible = [true, true, false];
+            view.rois[1].visible = [false, false, true];
+            view.rois[0].dvh_selected = true;
+            view.camera.yaw = 0.4;
+            let ticket = view.requests.start(5);
+            cx.notify();
+            ticket
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("roi-0-1").is_none());
+        assert!(window.try_find("roi-0-2").is_none());
+        window.right_click("roi-select-1", cx);
+        ticket
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("popup-menu").visible());
+        window.within("popup-menu").click(0usize, cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let view = desktop.read(cx);
+        assert_eq!(view.workspace.layout, Mode::Wireframe);
+        assert_eq!(view.workspace.tab, crate::workspace::WorkspaceTab::ThreeD);
+        assert_eq!(view.selected_roi.as_ref(), Some(&view.rois[1].id));
+        assert_eq!(view.rois[0].visible, [true, true, false]);
+        assert_eq!(view.rois[1].visible, [false, true, true]);
+        assert_eq!(view.rois.iter().filter(|roi| roi.visible[1]).count(), 2);
+        assert_eq!(view.camera.yaw, 0.4);
+        assert!(view.rois[0].dvh_selected && !view.rois[1].dvh_selected);
+        assert!(view.requests.is_current(5, &ticket));
+        assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+        assert!(window.try_find("roi-solo-1-1").is_none());
+        assert!(window.try_find("roi-solo-1-2").is_none());
+        let target = view.rois[1].id.clone();
+        desktop.update(cx, |view, cx| {
+            // 来源不再存在或仍在加载时，旧右键回调不得生成其它结构。
+            view.generate_roi_3d(&RoiId { struct_uid: "stale-structure".into(), number: target.number }, cx);
+            assert_eq!(view.selected_roi.as_ref(), Some(&target));
+            view.loading = true;
+            let other = view.rois[0].id.clone();
+            view.generate_roi_3d(&other, cx);
+            assert_eq!(view.selected_roi.as_ref(), Some(&target));
+            view.loading = false;
+            view.generate_roi_3d(&target, cx);
+            assert!(view.rois.iter().all(|roi| roi.visible[1]));
+            assert_eq!(view.camera.yaw, 0.4);
+            assert!(view.requests.is_current(5, &ticket));
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn dvh_ui_show_computes_and_displays_independently_of_image_sidebar(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    let step_ticket = cx.update_window(handle, |_, window, cx| {
+        let ticket = desktop.update(cx, |view, cx| {
+            view.workspace.set_layout(Mode::Dvh);
+            view.workspace.set_analysis_mode(crate::workspace::AnalysisMode::Statistics);
+            view.workspace.sidebar_tab = SidebarTab::DisplaySet;
+            assert_eq!(view.step_input.read(cx).value().as_str(), "0.01");
+            let ticket = view.requests.start(5);
+            cx.notify();
+            ticket
+        });
+        window.render_frame(cx);
+        assert!(window.find("statistics-table").visible());
+        assert_eq!(window.find("stats-show-0").checked(), Some(false));
+        assert!(window.try_find("stats-calc-0").is_none());
+        assert!(window.try_find("stats-calc-all").is_none());
+        window.click("stats-show-0", cx);
+        assert!(desktop.read(cx).rois[0].dvh_selected);
+        assert!(desktop.read(cx).rois[0].visible[2]);
+        assert!(!desktop.read(cx).rois[0].visible[0]);
+        assert!(!desktop.read(cx).requests.is_current(5, &ticket));
+        assert_eq!(desktop.read(cx).dvh_batch_ids, vec![desktop.read(cx).rois[0].id.clone()]);
+        assert_eq!(desktop.read(cx).dvh_batch_state, "失败");
+        assert!(window.try_find("compute").is_none());
+        let step_ticket = desktop.update(cx, |view, _| view.requests.start(5));
+        desktop.update(cx, |view, cx| {
+            view.step_input.update(cx, |input, cx| {
+                input.set_value("2", window, cx);
+                cx.emit(gpui_kit::component::input::InputEvent::PressEnter { secondary: false, shift: false });
+            });
+        });
+        step_ticket
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!desktop.read(cx).requests.is_current(5, &step_ticket));
+        assert_eq!(desktop.read(cx).dvh_batch_ids, vec![desktop.read(cx).rois[0].id.clone()]);
+        window.click("roi-0-0", cx);
+        assert!(desktop.read(cx).rois[0].visible[2]);
+        window.click("stats-show-0", cx);
+        assert_eq!(window.find("stats-show-0").checked(), Some(false));
+        assert!(!desktop.read(cx).rois[0].dvh_selected);
+        assert!(desktop.read(cx).rois[0].visible[0]);
+        assert!(window.find("stats-roi-0").visible());
+        window.click("stats-show-all", cx);
+        assert!(desktop.read(cx).rois.iter().all(|roi| roi.visible[2] && roi.dvh_selected));
+        window.click("stats-show-all", cx);
+        let view = desktop.read(cx);
+        assert!(view.rois.iter().all(|roi| !roi.visible[2] && !roi.dvh_selected));
+        assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+        assert!(!view.computing_dvh && view.dvh_batch_ids.is_empty());
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn dvh_ui_sorting_preserves_stats_tickets_and_checkbox_identity(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, cx| {
+        let (ids, ticket, curves, metadata) = desktop.update(cx, |view, cx| {
+            view.workspace.set_layout(Mode::Dvh);
+            view.workspace.set_analysis_mode(crate::workspace::AnalysisMode::Statistics);
+            view.rois[0].name = "zeta".into();
+            view.rois[1].name = "Alpha".into();
+            view.rois[1].visible[2] = true;
+            view.rois[1].dvh_selected = true;
+            let ids: Vec<_> = view.rois.iter().map(|roi| roi.id.clone()).collect();
+            rtview_core::compute_dvh(view.data.as_ref().unwrap(), &ids, 1., &AtomicBool::new(false), |curve| {
+                view.curves.push(curve);
+            }).unwrap();
+            view.dvh_cache.get_mut().curves_reset();
+            let ticket = view.requests.start(5);
+            cx.notify();
+            (ids, ticket, view.curves.clone(), view.dvh_metadata.clone())
+        });
+        window.render_frame(cx);
+        window.click("stats-name-sort", cx);
+        assert_eq!(desktop.read(cx).dvh_rows().iter().map(|row| &row.id).collect::<Vec<_>>(), vec![&ids[1], &ids[0]]);
+        window.click("stats-name-sort", cx);
+        assert_eq!(desktop.read(cx).dvh_rows().iter().map(|row| &row.id).collect::<Vec<_>>(), vec![&ids[0], &ids[1]]);
+        window.click("stats-selected-first", cx);
+        let rows = desktop.read(cx).dvh_rows();
+        assert_eq!(rows.iter().map(|row| &row.id).collect::<Vec<_>>(), vec![&ids[1], &ids[0]]);
+        assert_eq!(rows[0].stats, Some(rtview_core::statistics(&curves[1])));
+        assert!(window.find("stats-roi-1").bounds().origin.y < window.find("stats-roi-0").bounds().origin.y);
+        assert_eq!(desktop.read(cx).curves, curves);
+        assert_eq!(desktop.read(cx).dvh_metadata, metadata);
+        assert!(desktop.read(cx).requests.is_current(5, &ticket));
+        window.click("stats-show-0", cx);
+        assert!(desktop.read(cx).rois[0].visible[2] && desktop.read(cx).rois[0].dvh_selected);
+        assert_eq!(desktop.read(cx).dvh_batch_ids, ids);
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn dvh_ui_table_headers_and_controls_stay_fixed_while_body_scrolls(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.simulate_window_resize(handle, size(px(1000.), px(700.)));
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            view.workspace.set_layout(Mode::Dvh);
+            view.workspace.set_analysis_mode(crate::workspace::AnalysisMode::Statistics);
+            let struct_uid = view.rois[0].id.struct_uid.clone();
+            for number in 1000..1040 {
+                view.rois.push(RoiView {
+                    id: RoiId { struct_uid: struct_uid.clone(), number },
+                    name: format!("Long synthetic ROI name {number}"), color: [120, 160, 200],
+                    visible: [false; 3], dvh_selected: false, picker: None,
+                });
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let header = window.find("stats-controls-header").bounds();
+        let metric_header = window.find("stats-metrics-header").bounds();
+        let first = window.find("stats-roi-0").bounds();
+        window.scroll("stats-control-rows", ScrollDelta::Pixels(point(px(0.), px(-400.))), cx);
+        assert_eq!(window.find("stats-controls-header").bounds(), header);
+        assert_eq!(window.find("stats-metrics-header").bounds(), metric_header);
+        assert!(window.find("stats-roi-0").bounds().origin.y < first.origin.y);
+        assert!(desktop.read(cx).stats_scroll.offset().y < px(0.));
+        let y = desktop.read(cx).stats_scroll.offset().y;
+        window.scroll("stats-metric-rows", ScrollDelta::Pixels(point(px(0.), px(-80.))), cx);
+        assert!(desktop.read(cx).stats_scroll.offset().y < y);
+        window.scroll("stats-metrics-scroll", ScrollDelta::Pixels(point(px(-200.), px(0.))), cx);
+        assert_eq!(window.find("stats-controls-header").bounds(), header);
+        assert!(window.find("stats-metrics-header").bounds().origin.x < metric_header.origin.x);
+        assert_eq!(desktop.read(cx).dvh_rows().len(), 42);
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn ui_polish_roi_names_only_disambiguate_duplicates_and_keep_original_identity(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, _| {
+            let ids: Vec<_> = view.rois.iter().map(|roi| roi.id.clone()).collect();
+            view.rois[0].name = "Lung".into();
+            view.rois[1].name = "Kidney".into();
+            assert_eq!(view.roi_labels()[&ids[0]], "Lung");
+            assert_eq!(view.roi_labels()[&ids[1]], "Kidney");
+            view.rois[1].name = "Lung".into();
+            view.roi_explorer.query = format!("#{}", ids[0].number);
+            assert!(view.roi_explorer.matches(&ids[0], &view.rois[0].name));
+            assert!(!view.roi_explorer.matches(&ids[1], &view.rois[1].name));
+            let rows = view.dvh_rows();
+            for (index, id) in ids.iter().enumerate() {
+                let expected = format!("Lung · #{}", id.number);
+                assert_eq!(view.roi_labels()[id], expected);
+                assert_eq!(rows[index].display_name, expected);
+                assert_eq!(rows[index].name, "Lung");
+                assert_eq!(&rows[index].id, id);
+            }
+            view.rois[1].name = "  ".into();
+            for lang in [Lang::Cn, Lang::En] {
+                view.lang = lang;
+                let label = format!("{} · #{}", strings(lang).text("未命名结构"), ids[1].number);
+                assert_eq!(view.roi_labels()[&ids[1]], label);
+                let details = view.roi_details(&ids[0], &view.rois[0].name);
+                assert!(details.contains("Lung") && details.contains(&ids[0].number.to_string()));
+                assert!(details.contains(&ids[0].struct_uid));
+            }
+            assert_eq!(view.dvh_rows()[1].name, "  ");
+            view.rois[1].name = "ROI_2".into();
+            assert_eq!(view.roi_labels()[&ids[1]], "ROI_2");
+            assert!(view.rois.iter().all(|roi| roi.visible == [false; 3] && !roi.dvh_selected));
+            assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn ui_polish_toolbar_groups_views_and_window_enter(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.try_find("wl-apply").is_none());
+        let actions = ["import", "cancel", "view-2d", "view-dvh", "select"]
+            .map(|id| window.find(id).bounds().origin.x);
+        assert!(actions.windows(2).all(|pair| pair[0] < pair[1]));
+        for (group, ids) in [
+            ("toolbar-file", vec!["import", "cancel"]),
+            ("toolbar-views", vec!["view-2d", "view-dvh"]),
+            ("toolbar-tools", vec!["select", "zoom", "pan"]),
+            ("toolbar-window", vec!["window", "Head", "Abdomen", "Lung", "Bone"]),
+        ] {
+            let bounds = window.find(group).bounds();
+            for id in ids {
+                let child = window.find(id).bounds();
+                assert!(child.origin.x >= bounds.origin.x && child.right() <= bounds.right());
+            }
+        }
+        window.click("view-dvh", cx);
+        assert_eq!(desktop.read(cx).workspace.layout, Mode::Dvh);
+        window.click("view-2d", cx);
+        assert_eq!(desktop.read(cx).workspace.layout, Mode::Image);
+        window.click("zoom", cx);
+        assert!(desktop.read(cx).tool == super::Tool::Zoom);
+        window.click("pan", cx);
+        assert!(desktop.read(cx).tool == super::Tool::Pan);
+        window.click("select", cx);
+        assert!(desktop.read(cx).tool == super::Tool::Select);
+        desktop.update(cx, |view, cx| {
+            view.width_input.update(cx, |input, cx| input.set_value("420", window, cx));
+            view.center_input.update(cx, |input, cx| {
+                input.set_value("65", window, cx);
+                cx.emit(gpui_kit::component::input::InputEvent::PressEnter { secondary: false, shift: false });
+            });
+        });
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        let view = desktop.read(cx);
+        assert_eq!(view.center, 65.);
+        assert_eq!(view.width, 420.);
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn ui_polish_roi_tools_only_expand_for_selected_row_in_patient_sidebar(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, cx| {
+        let ticket = desktop.update(cx, |view, cx| {
+            view.workspace.select(crate::workspace::WorkspaceTab::Structures);
+            view.workspace.sidebar_tab = SidebarTab::DisplaySet;
+            view.selected_roi = None;
+            cx.notify();
+            view.requests.start(5)
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("roi-solo-0-0").is_none());
+        assert!(window.try_find("roi-locate-1").is_none());
+        window.click("roi-select-0", cx);
+        assert!(window.find("roi-solo-0-0").visible());
+        assert!(window.try_find("roi-solo-1-0").is_none());
+        window.click("roi-select-1", cx);
+        assert!(window.try_find("roi-solo-0-0").is_none());
+        assert!(window.find("roi-locate-1").visible());
+        let view = desktop.read(cx);
+        assert_eq!(view.selected_roi.as_ref(), Some(&view.rois[1].id));
+        assert!(view.rois.iter().all(|roi| roi.visible == [false; 3] && !roi.dvh_selected));
+        assert!(view.requests.is_current(5, &ticket));
+        assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn ui_polish_analysis_uses_one_tab_set_and_restores_wide_split(cx: &mut TestAppContext) {
+    use crate::workspace::{AnalysisMode, AnalysisPane};
+    let (handle, desktop) = setup_sidebar(cx, true);
+    let ticket = cx.update(|cx| desktop.update(cx, |view, cx| {
+        view.workspace.set_layout(Mode::Dvh);
+        view.workspace.sidebar_open = false;
+        cx.notify();
+        view.requests.start(5)
+    }));
+    cx.simulate_window_resize(handle, size(px(800.), px(600.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("analysis-both-tab").is_none());
+        assert!(window.try_find("analysis-narrow-curves").is_none());
+        assert!(window.try_find("analysis-narrow-stats").is_none());
+        window.click("analysis-stats-tab", cx);
+        assert_eq!(desktop.read(cx).workspace.analysis_mode, AnalysisMode::SideBySide);
+        assert_eq!(desktop.read(cx).workspace.analysis_fallback, AnalysisPane::Statistics);
+        assert!(window.find("statistics-table").visible());
+        assert!(window.find("stats-definition").visible());
+        window.click("analysis-max-stats", cx);
+        assert_eq!(desktop.read(cx).workspace.analysis_maximized, Some(AnalysisPane::Statistics));
+        window.click("analysis-max-stats", cx);
+        assert!(desktop.read(cx).workspace.analysis_maximized.is_none());
+    }).unwrap();
+    cx.simulate_window_resize(handle, size(px(1440.), px(900.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.find("analysis-both-tab").visible());
+        assert!(window.find("statistics-table").visible());
+        let plot = desktop.read(cx).plot_bounds;
+        assert!(plot[2] > 100. && plot[3] > 20., "{plot:?}");
+    }).unwrap();
+    cx.simulate_window_resize(handle, size(px(800.), px(600.)));
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| { view.lang = Lang::En; cx.notify(); });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.find("statistics-table").visible());
+        assert!(window.try_find("analysis-both-tab").is_none());
+        window.click("analysis-curves-tab", cx);
+        let view = desktop.read(cx);
+        assert_eq!(view.workspace.analysis_fallback, AnalysisPane::Curves);
+        let plot = view.plot_bounds;
+        assert!(plot[2] > 100. && plot[3] > 20. && plot[1] + plot[3] <= 600., "{plot:?}");
+        assert!(view.requests.is_current(5, &ticket));
+        assert!(view.rois.iter().all(|roi| !roi.dvh_selected));
+        assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn dose_radios_only_change_units_and_sidebar_switch_keeps_unsubmitted_draft(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, cx| {
+        window.click("sidebar-dose", cx);
+        let (key, tickets) = desktop.update(cx, |view, _| {
+            (view.doses.percentages_key(), (0..10).map(|lane| view.requests.start(lane)).collect::<Vec<_>>())
+        });
+        window.click("isodose-absolute", cx);
+        assert!(desktop.read(cx).doses.absolute);
+        assert_eq!(window.find("isodose-absolute").checked(), Some(true));
+        window.click("isodose-relative", cx);
+        assert!(!desktop.read(cx).doses.absolute);
+        assert_eq!(desktop.read(cx).doses.percentages_key(), key);
+        for (lane, ticket) in tickets.iter().enumerate() {
+            assert!(desktop.read(cx).requests.is_current(lane, ticket));
+        }
+        for index in 0..7 {
+            assert_eq!(window.find(format!("dose-{index}")).checked(), Some(true));
+        }
+        window.click("dose-0", cx);
+        assert_eq!(window.find("dose-0").checked(), Some(false));
+        assert!(desktop.read(cx).doses.visible[1..].iter().all(|visible| *visible));
+        window.click("dose-all", cx);
+        assert!(desktop.read(cx).doses.visible.iter().all(|visible| *visible));
+        let display_key = desktop.update(cx, |view, cx| {
+            view.dose_inputs[0].update(cx, |input, cx| input.set_value("37.5", window, cx));
+            view.dose_display_key
+        });
+        window.click("sidebar-display", cx);
+        window.click("sidebar-dose", cx);
+        let view = desktop.read(cx);
+        assert_eq!(view.dose_inputs[0].read(cx).value().as_str(), "37.5");
+        assert_eq!(view.dose_display_key, display_key);
+        assert_eq!(view.doses.percentages_key(), key);
+        assert!(window.find("color-wash-opacity").visible());
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn dose_without_grid_disables_absolute_unit_and_keeps_relative_available(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, false);
+    cx.update_window(handle, |_, window, cx| {
+        window.click("sidebar-dose", cx);
+        assert_eq!(window.find("isodose-absolute").checked(), Some(false));
+        assert_eq!(window.find("isodose-relative").checked(), Some(true));
+        // 当前 Radio 未暴露 disabled 语义，用实际点击验证禁用行为。
+        window.click("isodose-absolute", cx);
+        assert!(!desktop.read(cx).doses.absolute);
+        window.click("isodose-relative", cx);
+        assert_eq!(window.find("isodose-relative").checked(), Some(true));
+        assert!(window.find("color-wash-opacity").visible());
+        for index in 0..7 {
+            assert!(window.find(format!("dose-{index}")).visible());
+        }
+    }).unwrap();
+}
