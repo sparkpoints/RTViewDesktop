@@ -123,7 +123,17 @@ impl Fixture {
             obj.push(text(tags::RT_PLAN_LABEL, VR::SH, format!("Plan {name}")));
             obj.push(sequence(tags::REFERENCED_STRUCTURE_SET_SEQUENCE, vec![vec![text(tags::REFERENCED_SOP_CLASS_UID, VR::UI, STRUCT), text(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, &structure)]]));
             obj.push(sequence(tags::FRACTION_GROUP_SEQUENCE, vec![vec![text(tags::FRACTION_GROUP_NUMBER, VR::IS, "1"), text(tags::NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "5")], vec![text(tags::FRACTION_GROUP_NUMBER, VR::IS, "2"), text(tags::NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "7")]]));
-            obj.push(sequence(tags::BEAM_SEQUENCE, vec![vec![text(tags::TREATMENT_MACHINE_NAME, VR::SH, "Synthetic")]]));
+            obj.push(sequence(tags::BEAM_SEQUENCE, vec![vec![
+                text(tags::TREATMENT_MACHINE_NAME, VR::SH, "Synthetic"),
+                text(tags::BEAM_NUMBER, VR::IS, "1"),
+                text(tags::BEAM_NAME, VR::LO, format!("Beam {name}")),
+                text(tags::BEAM_TYPE, VR::CS, "DYNAMIC"),
+                text(tags::RADIATION_TYPE, VR::CS, "PHOTON"),
+                sequence(tags::CONTROL_POINT_SEQUENCE, vec![vec![
+                    text(tags::NOMINAL_BEAM_ENERGY, VR::DS, "6"),
+                    text(tags::GANTRY_ANGLE, VR::DS, "90"),
+                ], vec![text(tags::GANTRY_ANGLE, VR::DS, "180")]]),
+            ], vec![text(tags::BEAM_NUMBER, VR::IS, "2")]]));
             write(&directory, &format!("plan-{name}.dcm"), obj);
             let mut obj = base("RTDOSE", DOSE, &dose);
             obj.extend(
@@ -327,6 +337,12 @@ fn generated_dicom_switches_rt_and_reuses_revision_matched_snapshots() {
         ct_decodes: 3, structure_parses: 1, plan_parses: 1, dose_decodes: 1,
     });
     assert_eq!(initial.pixel_data[[2, 1, 3]], 213);
+    assert_eq!(initial.beams().len(), 2);
+    let beam = &initial.beams()[0];
+    assert_eq!((&*beam.number, &*beam.beam_type, &*beam.radiation_type), ("1", "DYNAMIC", "PHOTON"));
+    assert_eq!((&*beam.machine, &*beam.energy, &*beam.gantry_angle, beam.control_points), ("Synthetic", "6", "90", 2));
+    assert!(initial.beams()[1].energy.is_empty());
+    assert_eq!(initial.beams()[1].control_points, 0);
     let mut fork = session.clone();
     let other = if initial.dose_uid == uid("40.1") { "2" } else { "1" };
     let other_structure = uid(&format!("20.{other}"));
@@ -341,12 +357,14 @@ fn generated_dicom_switches_rt_and_reuses_revision_matched_snapshots() {
     assert_eq!(mixed_counts.dose_decodes, 1);
     assert_eq!(mixed_counts.plan_parses, 1);
     assert_eq!(mixed_counts.structure_parses, 2);
+    assert_eq!(initial.beams()[0].name, mixed.beams()[0].name);
     assert!(Arc::ptr_eq(initial.dose_grid.as_ref().unwrap(), mixed.dose_grid.as_ref().unwrap()));
     assert!(!Arc::ptr_eq(&initial.rois, &mixed.rois));
     assert_ne!(initial.content_revision, mixed.content_revision);
     assert_eq!(initial.ct_content_revision, mixed.ct_content_revision);
     let plan_and_dose = RtSelection { dose_uid: Some(uid(&format!("40.{other}"))), ..Default::default() };
     let second = session.select_rt(&plan_and_dose).unwrap();
+    assert_ne!(initial.beams()[0].name, second.beams()[0].name);
     assert!(Arc::ptr_eq(&mixed.rois, &second.rois));
     let counts = session.store().cache_stats().loads;
     assert_eq!(counts, rtview_core::LoadCounts {

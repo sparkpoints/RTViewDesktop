@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::revision::{file_revision, read_object};
 use crate::image_decode::decode_image_into;
 use std::path::PathBuf;
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{atomic::AtomicBool, Arc, Mutex, Weak};
 use std::time::Instant;
 use walkdir::WalkDir;
 
@@ -105,6 +105,7 @@ pub struct DicomData {
     pub pixel_data: Arc<Array3<i16>>, // HU values
     pub rois: Arc<Vec<DicomRoi>>,
     pub dose_grid: Option<Arc<Array3<f32>>>, // Dose in Gy
+    pub(crate) dose_maximum: Arc<Mutex<DoseMaximum>>,
     pub total_dose: f32,                     // Used for percentage calculation
     pub pixel_spacing: (f64, f64, f64),      // CT dx, dy, dz
     pub origin: (f64, f64, f64),             // CT ImagePositionPatient
@@ -360,11 +361,59 @@ pub(crate) struct ImageSliceMetadata {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct BeamInfo {
+    pub number: String,
+    pub name: String,
+    pub beam_type: String,
+    pub radiation_type: String,
+    pub machine: String,
+    pub energy: String,
+    pub gantry_angle: String,
+    pub control_points: usize,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DoseMaximum {
+    grid: Weak<Array3<f32>>,
+    value: f32,
+}
+
+impl DicomData {
+    /// Weak 绑定实际网格；替换网格或 Arc::make_mut 后不会复用旧值。
+    pub(crate) fn maximum_dose(&self, cancel: &AtomicBool) -> Result<f32, CoreError> {
+        check_cancel(cancel)?;
+        let grid = self.dose_grid.as_ref().ok_or(CoreError::NoDose)?;
+        {
+            let cached = self.dose_maximum.lock().unwrap_or_else(|error| error.into_inner());
+            if cached.grid.upgrade().is_some_and(|previous| Arc::ptr_eq(&previous, grid)) {
+                return Ok(cached.value);
+            }
+        }
+        let mut value = 0.0f32;
+        for (index, &dose) in grid.iter().enumerate() {
+            if index % 4096 == 0 { check_cancel(cancel)?; }
+            value = value.max(dose);
+        }
+        check_cancel(cancel)?;
+        *self.dose_maximum.lock().unwrap_or_else(|error| error.into_inner()) = DoseMaximum {
+            grid: Arc::downgrade(grid),
+            value,
+        };
+        Ok(value)
+    }
+
+    pub fn beams(&self) -> &[BeamInfo] {
+        &self.plan_metadata.beams
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PlanMetadata {
     pub label: String,
     pub name: String,
     pub machine: String,
     pub fraction_groups: Vec<(i32, i32)>,
+    pub beams: Vec<BeamInfo>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1345,6 +1394,7 @@ impl DicomParser {
             let mut plan_label = String::new();
             let mut plan_display_name = String::new();
             let mut machine_id = String::new();
+            let mut beams = Vec::new();
             // 所有处方分组：(FractionGroupNumber, NumberOfFractionsPlanned)
             let mut fraction_groups: Vec<(i32, i32)> = Vec::new();
             if let Some(plan) = &plan_info_obj {
@@ -1374,6 +1424,21 @@ impl DicomParser {
                     }
                     if let Ok(beam_seq) = obj.element(tags::BEAM_SEQUENCE) {
                         if let Some(items) = beam_seq.items() {
+                            for beam in items {
+                                let points = beam.element(tags::CONTROL_POINT_SEQUENCE)
+                                    .ok().and_then(|element| element.items());
+                                let first = points.and_then(|items| items.first());
+                                beams.push(BeamInfo {
+                                    number: elem_str_item(beam, tags::BEAM_NUMBER),
+                                    name: elem_str_item(beam, tags::BEAM_NAME),
+                                    beam_type: elem_str_item(beam, tags::BEAM_TYPE),
+                                    radiation_type: elem_str_item(beam, tags::RADIATION_TYPE),
+                                    machine: elem_str_item(beam, tags::TREATMENT_MACHINE_NAME),
+                                    energy: first.map(|point| elem_str_item(point, tags::NOMINAL_BEAM_ENERGY)).unwrap_or_default(),
+                                    gantry_angle: first.map(|point| elem_str_item(point, tags::GANTRY_ANGLE)).unwrap_or_default(),
+                                    control_points: points.map_or(0, |items| items.len()),
+                                });
+                            }
                             if let Some(first) = items.first() {
                                 machine_id = elem_str_item(first, tags::TREATMENT_MACHINE_NAME);
                             }
@@ -1382,7 +1447,7 @@ impl DicomParser {
                 }
             }
             Arc::new(PlanMetadata {
-                label: plan_label, name: plan_display_name, machine: machine_id, fraction_groups,
+                label: plan_label, name: plan_display_name, machine: machine_id, fraction_groups, beams,
             })
         };
         let plan_label = plan_metadata.label.clone();
@@ -1667,6 +1732,7 @@ impl DicomParser {
                 pixel_data: volume,
                 rois,
                 dose_grid,
+                dose_maximum: Default::default(),
                 total_dose,
                 pixel_spacing,
                 origin,

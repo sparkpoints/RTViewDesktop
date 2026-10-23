@@ -15,7 +15,7 @@ use crate::{
         DoseOrientation, DoseImageMode, AnalysisMode, AnalysisPane},
 };
 use gpui_kit::component::{
-    Disableable, Selectable, Sizable,
+    Disableable, Selectable, Sizable, WindowExt,
     button::Button,
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     input::{Input, InputEvent, InputState},
@@ -562,6 +562,7 @@ pub struct Desktop {
     selected_roi: Option<RoiId>,
     roi_explorer: RoiExplorer,
     display_collapsed: HashSet<String>,
+    patient_tree: RefCell<Option<Arc<Vec<crate::display_tree::DisplayNode>>>>,
     roi_search: Entity<InputState>,
     spatial_focus: Option<SpatialFocus>,
     spatial_error: Option<&'static str>,
@@ -653,8 +654,11 @@ fn selected_study(
 impl Desktop {
     fn s(&self) -> &'static Strings { strings(self.lang) }
 
-    /// 初始化与测试可显式指定语言，不读写用户偏好，也不触碰数据/缓存/任务。
-    pub fn set_initial_language(&mut self, lang: Lang) { self.lang = lang; }
+    /// 初始化与测试可显式指定语言；只失效本地化树，不读写用户偏好或启动任务。
+    pub fn set_initial_language(&mut self, lang: Lang) {
+        if self.lang != lang { self.patient_tree.get_mut().take(); }
+        self.lang = lang;
+    }
 
     pub fn set_language(&mut self, lang: Lang, cx: &mut Context<Self>) {
         self.set_initial_language(lang);
@@ -780,6 +784,7 @@ impl Desktop {
         self.data = None;
         self.selection = RtSelection::default();
         self.objects.clear();
+        self.patient_tree.get_mut().take();
         self.rois.clear();
         self.color_subscriptions.clear();
         self.meshes.clear();
@@ -960,6 +965,7 @@ impl Desktop {
             roi_explorer: RoiExplorer::default(),
             lang: Lang::Cn,
             display_collapsed: HashSet::new(),
+            patient_tree: RefCell::new(None),
             roi_search,
             spatial_focus: None,
             spatial_error: None,
@@ -1257,6 +1263,7 @@ impl Desktop {
                         self.data = Some(study.snapshot);
                         self.session = Some(study.session);
                         self.objects = study.objects;
+                        self.patient_tree.get_mut().take();
                         if !same_structure {
                             self.meshes.clear();
                             self.mesh_bounds.clear();
@@ -1528,17 +1535,17 @@ impl Desktop {
                         ..request
                     };
                     let gray = compute_slice(&data, &gray_request, &ticket.cancel)?.gray;
-                    (geometry, gray)
+                    (geometry, Some(gray))
                 } else {
                     let geometry = Arc::new(compute_slice(&data, &request, &ticket.cancel)?);
-                    let gray = geometry.gray.clone();
-                    (geometry, gray)
+                    (geometry, None)
                 };
                 if ticket.cancel.load(Ordering::Relaxed) {
                     return Err(CoreError::Cancelled);
                 }
+                let gray = gray.as_deref().unwrap_or(&geometry.gray);
                 let mut bgra = Vec::with_capacity(gray.len() * 4);
-                for g in gray {
+                for &g in gray {
                     bgra.extend_from_slice(&[g, g, g, 255]);
                 }
                 let buffer = image::RgbaImage::from_raw(
@@ -3651,14 +3658,21 @@ impl Desktop {
             }).to_owned()
         });
         let mut choices = vec![(None, self.s().text("自动").to_owned(), false, false)];
+        let mut uid_counts = HashMap::new();
+        let mut name_counts = HashMap::new();
+        for object in &objects {
+            *uid_counts.entry(object.uid.as_str()).or_insert(0usize) += 1;
+            let name = if object.label.trim().is_empty() { &object.file_name } else { &object.label };
+            *name_counts.entry(name.as_str()).or_insert(0usize) += 1;
+        }
         if modality == "RTDOSE" {
             choices.push((Some(String::new()), self.s().text("不加载").to_owned(),
                 self.selection.dose_uid.as_deref() == Some(""), false));
         }
         for object in &objects {
-            let duplicate = objects.iter().filter(|candidate| candidate.uid == object.uid).count() > 1;
+            let duplicate = uid_counts[object.uid.as_str()] > 1;
             let mut label = name(object);
-            if objects.iter().filter(|candidate| name(candidate) == label).count() > 1 {
+            if name_counts[label.as_str()] > 1 {
                 label = format!("{} · {}", label, object.file_name);
             }
             if duplicate { label.push_str(self.s().text("（UID 重复，引用有歧义）")); }
@@ -3692,6 +3706,99 @@ impl Desktop {
             }).into_any_element()
     }
 
+    fn patient_data_node(&self, node: &crate::display_tree::DisplayNode,
+        uid_counts: &HashMap<(&str, &str), usize>, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("data:{}", node.key);
+        let open = !self.display_collapsed.contains(&key);
+        let mut row = div().flex().items_center().gap_2().min_w_0()
+            .child(button(format!("data-node-{}", node.key), if open { "▾" } else { "▸" }, false)
+                .tooltip(node.label.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.display_collapsed.remove(&key) { this.display_collapsed.insert(key.clone()); }
+                    cx.notify();
+                })))
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
+                .child(node.label.clone()));
+        let mut details = div().id(format!("data-details-{}", node.key)).flex().flex_col()
+            .gap_1().min_w_0().overflow_x_scroll().text_xs().text_color(rgb(0xaabccc));
+        if let Some(index) = node.object {
+            let object = &self.objects[index];
+            let modality = match object.modality.as_str() {
+                "RTSTRUCT" => "RTSTRUCT", "RTPLAN" => "RTPLAN", _ => "RTDOSE",
+            };
+            let uid = object.uid.clone();
+            let unique = !uid.is_empty() && uid_counts.get(&(modality, uid.as_str())) == Some(&1);
+            let revision = object.content_revision.clone();
+            let source = self.data.as_ref().map(|data| data.ct_content_revision.clone());
+            row = row.child(button(format!("data-load-{index}"), self.s().text("加载此对象"), false)
+                .disabled(!unique || self.loading || self.session.is_none())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.data.as_ref().map(|data| data.ct_content_revision.clone()) != source { return; }
+                    let matches: Vec<_> = this.objects.iter()
+                        .filter(|item| item.modality == modality && item.uid == uid).collect();
+                    if matches.len() != 1 || matches[0].content_revision != revision { return; }
+                    this.select_rt(modality, Some(uid.clone()), cx);
+                })));
+            let path = if object.file_path.as_os_str().is_empty() {
+                self.s().text("合成演示（无来源文件）").to_owned()
+            } else { object.file_path.display().to_string() };
+            let mut lines = vec![format!("{}: {path}", self.s().text("文件")), format!("SOP: {}", object.uid)];
+            if !object.description.is_empty() { lines.push(object.description.clone()); }
+            if !object.ref_struct_uid.is_empty() { lines.push(format!("RTSTRUCT ← {}", object.ref_struct_uid)); }
+            if !object.ref_plan_uid.is_empty() { lines.push(format!("RTPLAN ← {}", object.ref_plan_uid)); }
+            if object.modality == "RTSTRUCT" { lines.push(format!("ROI: {}", object.roi_count)); }
+            for line in lines {
+                details = details.child(div().min_w_0().child(line));
+            }
+        } else if node.key == "ct" {
+            if let Some(data) = &self.data {
+                details = details
+                    .child(self.s().format("series", &[data.series_instance_uid.clone()]))
+                    .child(self.s().format("frame_uid", &[data.frame_of_reference_uid.clone()]))
+                    .child(self.s().format("grid", &[data.width.to_string(), data.height.to_string(), data.slice_count.to_string()]));
+            }
+        }
+        let mut tree = div().flex().flex_col().gap_2().min_w_0().child(row);
+        if open {
+            tree = tree.child(div().ml(px(30.)).min_w_0().child(details));
+            for child in &node.children {
+                tree = tree.child(div().ml(px(18.)).pl_3().min_w_0().border_l_1()
+                    .border_color(rgb(0x344b5f)).child(self.patient_data_node(child, uid_counts, cx)));
+            }
+        }
+        tree.into_any_element()
+    }
+
+    fn patient_data_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let folder = self.session.as_ref().and_then(|session| {
+            session.lock().unwrap().store().source_folder().map(str::to_owned)
+        }).unwrap_or_else(|| self.s().text("合成演示（无来源文件）").to_owned());
+        let mut view = div().id("workspace-data-view").flex().flex_col().flex_1().min_h_0().min_w_0()
+            .gap_3().p_3().overflow_y_scroll().overflow_x_hidden()
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.s().text("患者数据管理")));
+        if self.data.is_none() {
+            return view.child(self.s().text("暂无影像数据，请先导入研究。")).into_any_element();
+        }
+        view = view.child(div().min_w_0().text_sm()
+            .child(format!("{}: {folder}", self.s().text("来源目录"))))
+            .child(div().text_xs().text_color(rgb(0xaabccc))
+                .child(self.s().text("当前 CT 与目录中的 RT 数据；层级按声明的引用组织。")));
+        let nodes = self.patient_tree.borrow_mut().get_or_insert_with(|| {
+            Arc::new(crate::display_tree::display_tree_in(&self.objects, self.data.as_deref(), self.lang))
+        }).clone();
+        let mut uid_counts = HashMap::new();
+        for object in &self.objects {
+            *uid_counts.entry((object.modality.as_str(), object.uid.as_str())).or_insert(0usize) += 1;
+        }
+        for node in nodes.iter() {
+            view = view.child(div().min_w_0().p_3().rounded_md().bg(rgb(0x18232e))
+                .border_1().border_color(rgb(0x344b5f)).child(self.patient_data_node(node, &uid_counts, cx)));
+        }
+        #[cfg(test)]
+        let view = view.test_support();
+        view.into_any_element()
+    }
+
     fn display_set(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut sidebar = div().id("sidebar-display-view").flex().flex_col().flex_shrink_0().gap_3()
             .child(self.patient_info());
@@ -3705,8 +3812,8 @@ impl Desktop {
         let ct = ct.test_support();
         sidebar = sidebar.child(ct);
         for (modality, label, section_id) in [
-            ("RTPLAN", "Plan", "patient-plan"),
-            ("RTDOSE", "Dose", "patient-dose"),
+            ("RTPLAN", "RP", "patient-plan"),
+            ("RTDOSE", "RD", "patient-dose"),
             ("RTSTRUCT", "RS", "patient-rs"),
         ] {
             let mut header = div().flex().items_center().gap_1()
@@ -3725,6 +3832,37 @@ impl Desktop {
                 if open { section = section.child(self.roi_tree(cx)); }
             } else {
                 section = section.child(header);
+            }
+            if let Some(data) = &self.data {
+                if modality == "RTDOSE" {
+                    if let Some(grid) = &data.dose_grid {
+                        let shape = grid.shape();
+                        section = section.child(div().id("dose-basic-info").ml(px(36.)).min_w_0()
+                            .p_2().rounded_md().bg(rgb(0x18232e)).border_1().border_color(rgb(0x344b5f))
+                            .text_color(rgb(0xc5d5e3)).text_xs().flex().flex_col().gap_1()
+                            .child(format!("{}: {:.2} Gy", self.s().text("网格最大剂量"), data.total_dose))
+                            .child(format!("{}: {} × {} × {}", self.s().text("剂量网格"), shape[2], shape[1], shape[0]))
+                            .child(format!("{}: {:.2} × {:.2} × {:.2} mm", self.s().text("体素间距"), data.dose_spacing.0, data.dose_spacing.1, data.dose_spacing.2)));
+                    }
+                } else if modality == "RTPLAN" && !data.plan_uid.is_empty() {
+                    let mut info = div().id("beam-info").ml(px(36.)).min_w_0()
+                        .p_2().rounded_md().bg(rgb(0x18232e)).border_1().border_color(rgb(0x344b5f))
+                        .text_color(rgb(0xc5d5e3)).text_xs().flex().flex_col().gap_2()
+                        .child(format!("{}: {}", self.s().text("分次数"), data.fractions));
+                    if data.beams().is_empty() {
+                        info = info.child(self.s().text("暂无 Beam 信息"));
+                    }
+                    let value = |text: &str| if text.is_empty() { "—".to_owned() } else { text.to_owned() };
+                    for beam in data.beams() {
+                        info = info.child(div().flex().flex_col().gap_1().border_t_1().border_color(rgb(0x344252)).pt_1()
+                            .child(div().text_color(rgb(0xe2edf5)).font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Beam {} · {}", value(&beam.number), value(&beam.name))))
+                            .child(format!("{} · {} · {}", value(&beam.beam_type), value(&beam.radiation_type), value(&beam.machine)))
+                            .child(format!("{}: {} · {}: {}°", self.s().text("标称能量"), value(&beam.energy), self.s().text("起始机架角"), value(&beam.gantry_angle)))
+                            .child(format!("{}: {}", self.s().text("控制点数"), beam.control_points)));
+                    }
+                    section = section.child(info);
+                }
             }
             #[cfg(test)]
             let section = section.test_support();
@@ -3750,20 +3888,15 @@ impl Desktop {
         id: String,
         label: &str,
         action: RoiToggle,
+        roi: Option<&RoiView>,
         column: usize,
         cx: &mut Context<Self>,
     ) -> gpui_kit::base::Checkbox {
         use gpui_kit::base::CheckboxState;
-        let ids: Vec<_> = match &action {
-            RoiToggle::All => self.rois.iter().map(|roi| roi.id.clone()).collect(),
-            RoiToggle::One(id) => vec![id.clone()],
+        let (state, empty) = match &action {
+            RoiToggle::All => (VisibilityState::from_values(self.rois.iter().map(|roi| roi.visible[column])), self.rois.is_empty()),
+            RoiToggle::One(_) => (VisibilityState::from_values(roi.map(|roi| roi.visible[column])), roi.is_none()),
         };
-        let members: Vec<_> = self
-            .rois
-            .iter()
-            .filter(|roi| ids.contains(&roi.id))
-            .collect();
-        let state = VisibilityState::from_values(members.iter().map(|roi| roi.visible[column]));
         let (semantic, mark) = match state {
             VisibilityState::Hidden => (CheckboxState::Unchecked, " "),
             VisibilityState::Mixed => (CheckboxState::Indeterminate, "−"),
@@ -3772,14 +3905,14 @@ impl Desktop {
         let owner = cx.entity().downgrade();
         gpui_kit::base::Checkbox::new(ElementId::Name(id.into()))
             .state(semantic)
-            .disabled(members.is_empty())
+            .disabled(empty)
             .accessibility_label(format!("{} · {}", if label.is_empty() { [self.s().text("影像"), "3D", self.s().text("DVH 显示")][column] } else { label }, self.s().text(state.label())))
             .flex()
             .items_center()
             .gap_1()
             .p_1()
             .text_xs()
-            .text_color(rgb(if members.is_empty() {
+            .text_color(rgb(if empty {
                 0x718096
             } else {
                 0xd6e1ec
@@ -3820,16 +3953,10 @@ impl Desktop {
                 )),
             );
         }
-        if self.roi_explorer.has_solo(0) {
-            sidebar = sidebar.child(
-                button("roi-restore-0", self.s().text("恢复 2D Solo"), false)
-                    .on_click(cx.listener(|this, _, _, cx| this.restore_solo(0, cx))),
-            );
-        }
         let headers = div().id("roi-table-header").flex().items_center().flex_shrink_0()
             .border_b_1().border_color(rgb(0x344252)).pb_1()
             .child(div().w(px(36.)).flex_shrink_0().flex().justify_center()
-                .child(self.roi_checkbox("all-0".into(), "", RoiToggle::All, 0, cx)));
+                .child(self.roi_checkbox("all-0".into(), "", RoiToggle::All, None, 0, cx)));
         let headers = headers.child(div().flex_1().min_w_0().text_xs().child(self.s().text("ROI 名称")))
             .child(div().w(px(8.)).flex_shrink_0());
         #[cfg(test)]
@@ -3860,7 +3987,7 @@ impl Desktop {
             let cells = div().flex().items_center()
                 .child(div().w(px(36.)).flex_shrink_0().flex().justify_center()
                     .child(self.roi_checkbox(
-                        format!("roi-{i}-0"), "", RoiToggle::One(roi.id.clone()), 0, cx,
+                        format!("roi-{i}-0"), "", RoiToggle::One(roi.id.clone()), Some(roi), 0, cx,
                     )));
             let cells = cells.child(div().flex_1().min_w_0().child(
                 button(
@@ -3875,39 +4002,71 @@ impl Desktop {
             let mut row = div().id(ElementId::Name(format!("roi-row-{i}").into()))
                 .flex().flex_col().flex_shrink_0().gap_1().child(cells);
             if selected { row = row.bg(rgb(0x243d5a)); }
-            // 仅为选中行展开颜色、Solo 与定位。
-            if selected {
-                let mut controls = div().flex().flex_wrap().items_center().gap_1();
-                if let Some(picker) = &roi.picker {
-                    controls = controls.child(ColorPicker::new(picker).small());
-                }
-                let id = roi.id.clone();
-                controls = controls.child(
-                    button(
-                        format!("roi-solo-{i}-0"),
-                        self.s().format("solo", &["2D".into()]),
-                        false,
-                    ).on_click(cx.listener(move |this, _, _, cx| this.solo_roi(&id, 0, cx))),
-                );
-                let id = roi.id.clone();
-                controls = controls.child(
-                    button(format!("roi-locate-{i}"), self.s().text("定位"), false)
-                        .disabled(self.loading)
-                        .on_click(cx.listener(move |this, _, _, cx| this.locate_selected_roi(&id, cx))),
-                );
-                row = row.child(controls);
-            }
             let owner = cx.entity().downgrade();
             let id = roi.id.clone();
             let label = self.s().text("显示 3D");
+            let solo_label = self.s().format("solo", &["2D".into()]);
+            let locate_label = self.s().text("定位");
+            let color_label = self.s().text("修改颜色");
+            let restore_label = self.s().text("恢复 2D Solo");
+            let has_solo = self.roi_explorer.has_solo(0);
+            let picker = roi.picker.clone();
             let disabled = self.loading;
             sidebar = sidebar.child(row.context_menu(move |menu, _, _| {
-                let owner = owner.clone();
-                let id = id.clone();
-                menu.item(PopupMenuItem::new(label).disabled(disabled)
+                let target = id.clone();
+                let view = owner.clone();
+                let menu = menu.item(PopupMenuItem::new(label).disabled(disabled)
                     .on_click(move |_, _, cx| {
-                        let _ = owner.update(cx, |this, cx| this.generate_roi_3d(&id, cx));
-                    }))
+                        let _ = view.update(cx, |this, cx| this.generate_roi_3d(&target, cx));
+                    }));
+                let target = id.clone();
+                let view = owner.clone();
+                let menu = menu.item(PopupMenuItem::new(solo_label.clone()).disabled(disabled)
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.loading || !this.rois.iter().any(|roi| roi.id == target) { return; }
+                            this.select_roi(target.clone(), cx);
+                            this.solo_roi(&target, 0, cx);
+                        });
+                    }));
+                let target = id.clone();
+                let view = owner.clone();
+                let mut menu = menu.item(PopupMenuItem::new(locate_label).disabled(disabled)
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| this.locate_selected_roi(&target, cx));
+                    }));
+                if let Some(picker) = picker.clone() {
+                    let view = owner.clone();
+                    let target = id.clone();
+                    menu = menu.separator().item(PopupMenuItem::new(color_label).disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            let current = view.update(cx, |this, cx| {
+                                if this.loading { return false; }
+                                if !this.rois.iter().any(|roi| roi.id == target && roi.picker.as_ref() == Some(&picker)) { return false; }
+                                this.select_roi(target.clone(), cx);
+                                true
+                            }).unwrap_or(false);
+                            if !current { return; }
+                            let picker = picker.clone();
+                            window.open_dialog(cx, move |dialog, _, _| {
+                                let control = div().id(ElementId::Name(format!("roi-color-{i}").into()))
+                                    .child(ColorPicker::new(&picker).label(color_label));
+                                #[cfg(test)]
+                                let control = control.test_support();
+                                dialog.title(color_label).width(px(340.)).child(control)
+                            });
+                        }));
+                }
+                if has_solo {
+                    let view = owner.clone();
+                    menu = menu.item(PopupMenuItem::new(restore_label).disabled(disabled)
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                if !this.loading { this.restore_solo(0, cx); }
+                            });
+                        }));
+                }
+                menu
             }));
         }
         #[cfg(test)]
@@ -3982,6 +4141,7 @@ impl Desktop {
         sidebar = sidebar.child(units)
             .child(div().text_xs().text_color(rgb(0x9faebe))
                 .child(self.s().text("等剂量百分比以剂量网格最大值归一化，非处方剂量。")))
+            .child(div().text_xs().text_color(rgb(0x9faebe)).child(self.s().text("修改数值后按 Enter 提交")))
             .child(self.dose_checkbox(None, cx));
         if !has_dose {
             sidebar = sidebar.child(self.s().text("当前未加载剂量"));
@@ -3996,10 +4156,7 @@ impl Desktop {
                         .disabled(!has_dose))
                     .child(div().w(px(20.)).text_xs().child(if self.doses.absolute { "Gy" } else { "%" }))
                     .child(div().w(px(24.)).h(px(16.)).rounded_sm().flex_shrink_0()
-                        .bg(rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))))
-                    .child(button(format!("dose-apply-{i}"), self.s().text("应用"), false)
-                        .disabled(self.loading || !has_dose)
-                        .on_click(cx.listener(move |this, _, _, cx| this.apply_dose_level(i, cx)))),
+                        .bg(rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)))),
             );
         }
         let wash = div().id("color-wash-opacity").flex().flex_col().gap_2()
@@ -4113,6 +4270,18 @@ impl Render for Desktop {
         }
         let toolbar = div().flex().flex_shrink_0().items_center().gap_2().p_2().bg(rgb(0x252d39))
             .child(file_controls).child(view_controls).child(tools).child(window_controls);
+        let mut tabs = div().flex().flex_shrink_0().flex_wrap().gap_1().px_2().py_1().bg(rgb(0x18232e));
+        for (tab, id, label) in WorkspaceTab::ALL {
+            let command = match tab {
+                WorkspaceTab::Overview => crate::menus::MenuCommand::WorkspaceOverview,
+                WorkspaceTab::Structures => crate::menus::MenuCommand::WorkspaceStructures,
+                WorkspaceTab::Dose => crate::menus::MenuCommand::WorkspaceDose,
+                WorkspaceTab::ThreeD => crate::menus::MenuCommand::WorkspaceThreeD,
+                WorkspaceTab::Data => crate::menus::MenuCommand::WorkspaceData,
+            };
+            tabs = tabs.child(button(id, self.s().text(label), self.workspace.tab == tab)
+                .on_click(cx.listener(move |this, _, window, cx| this.menu_command(command, window, cx))));
+        }
         let mut body = div().flex().flex_col().flex_1().min_w_0().min_h_0();
         if self.workspace.tab != WorkspaceTab::Data {
             if let Some(viewer) = self.workspace.maximized {
@@ -4168,28 +4337,7 @@ impl Render for Desktop {
         }
         }
         if self.workspace.tab == WorkspaceTab::Data {
-            let mut data_view = div().id("workspace-data-view").flex().flex_col().gap_3().p_3()
-                .overflow_y_scroll().overflow_x_hidden().child(self.s().text("研究对象与引用"));
-            if let Some(data) = &self.data {
-                data_view = data_view
-                    .child(self.s().format("series", &[format!("{}", data.series_instance_uid)]))
-                    .child(self.s().format("frame_uid", &[data.frame_of_reference_uid.clone()]))
-                    .child(self.s().format("grid", &[format!("{}", data.width), format!("{}", data.height), format!("{}", data.slice_count)]));
-                for object in &self.objects {
-                    let selected = match object.modality.as_str() {
-                        "RTSTRUCT" => object.uid == data.struct_uid,
-                        "RTPLAN" => object.uid == data.plan_uid,
-                        _ => object.uid == data.dose_uid,
-                    };
-                    data_view = data_view.child(div().flex().flex_col().gap_1()
-                        .child(format!("{} · {}{}", object.modality, object.label, if selected { self.s().text(" · 当前") } else { "" }))
-                        .child(format!("SOP：{}", object.uid))
-                        .child(self.s().format("references", &[format!("{}", object.ref_plan_uid), format!("{}", object.ref_struct_uid)])));
-                }
-            } else {
-                data_view = data_view.child(self.s().text("暂无影像数据，请先导入研究。"));
-            }
-            body = div().flex().flex_col().flex_1().min_w_0().min_h_0().child(data_view);
+            body = div().flex().flex_col().flex_1().min_w_0().min_h_0().child(self.patient_data_view(cx));
         }
         let mut content = div().flex().flex_1().min_w_0().min_h_0();
         if compact {
@@ -4242,6 +4390,7 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, _: &Chinese, window, cx| this.menu_command(crate::menus::MenuCommand::Chinese, window, cx)))
             .on_action(cx.listener(|this, _: &English, window, cx| this.menu_command(crate::menus::MenuCommand::English, window, cx)))
             .child(toolbar)
+            .child(tabs)
             .child(content)
             .child(
                 div()

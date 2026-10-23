@@ -1679,16 +1679,43 @@ fn typed_roi_explorer_flat_search_solo_and_locate_are_identity_safe(cx: &mut Tes
         window.click("roi-1-0", cx);
         assert!(!desktop.read(cx).rois[1].visible[0]);
         assert!(desktop.read(cx).rois[0].visible[0]);
-        window.click("roi-solo-1-0", cx);
+        window.right_click("roi-select-1", cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("popup-menu").click(1usize, cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         assert!(!desktop.read(cx).rois[0].visible[0]);
         assert!(desktop.read(cx).rois[1].visible[0]);
         assert!(desktop.read(cx).rois.iter().all(|r| r.visible[1] && r.visible[2]));
-        window.click("roi-restore-0", cx);
+        window.right_click("roi-select-1", cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("popup-menu").click(5usize, cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         assert!(desktop.read(cx).rois[0].visible[0]);
         assert!(!desktop.read(cx).rois[1].visible[0]);
         window.click("roi-1-0", cx);
         assert!(desktop.read(cx).rois[1].visible[0]);
-        window.click("roi-locate-1", cx);
+        window.right_click("roi-select-1", cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("popup-menu").click(2usize, cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         assert_eq!(desktop.read(cx).voxel, [2, 2, 2]);
         let focus = desktop.read(cx).spatial_focus.clone().unwrap();
         assert_eq!(focus.patient, [2., 2., 2.]);

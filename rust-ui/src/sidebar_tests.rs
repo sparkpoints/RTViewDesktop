@@ -42,6 +42,56 @@ fn setup_sidebar(cx: &mut TestAppContext, demo: bool) -> (AnyWindowHandle, Entit
     (handle, desktop)
 }
 
+#[gpui_kit::test]
+fn patient_data_tree_collapses_only_descendants(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, cx| {
+        let data = desktop.read(cx).data.clone().unwrap();
+        window.click("workspace-data", cx);
+        window.render_frame(cx);
+        let (structure, plan, dose) = desktop.read(cx).objects.iter().fold(
+            (String::new(), String::new(), String::new()), |mut ids, object| {
+                let key = format!("data-node-{}:{}", object.modality, object.uid);
+                match object.modality.as_str() {
+                    "RTSTRUCT" => ids.0 = key, "RTPLAN" => ids.1 = key, _ => ids.2 = key,
+                }
+                ids
+            });
+        assert!(window.find("workspace-data-view").visible());
+        let cached_tree = desktop.read(cx).patient_tree.borrow().as_ref().unwrap().clone();
+        let structure_bounds = window.find(structure.clone()).bounds();
+        let plan_bounds = window.find(plan.clone()).bounds();
+        let dose_bounds = window.find(dose.clone()).bounds();
+        assert!(structure_bounds.origin.x < plan_bounds.origin.x);
+        assert!(plan_bounds.origin.x < dose_bounds.origin.x);
+        window.click(plan.clone(), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(dose.clone()).is_none());
+        assert!(window.find(structure).visible());
+        window.click(plan, cx);
+        window.render_frame(cx);
+        assert!(window.try_find(dose).is_some());
+        assert!(Arc::ptr_eq(desktop.read(cx).patient_tree.borrow().as_ref().unwrap(), &cached_tree));
+        assert!(Arc::ptr_eq(desktop.read(cx).data.as_ref().unwrap(), &data));
+        desktop.update(cx, |view, cx| view.set_language(Lang::En, cx));
+        assert!(desktop.read(cx).patient_tree.borrow().is_none());
+        window.render_frame(cx);
+        assert!(!Arc::ptr_eq(desktop.read(cx).patient_tree.borrow().as_ref().unwrap(), &cached_tree));
+        desktop.update(cx, |view, cx| {
+            let ticket = view.requests.start(0);
+            let study = loaded(StudySession::demo(), &AtomicBool::new(false)).unwrap();
+            view.receive(Event::Loaded(ticket, Ok(study)), cx);
+            assert!(view.patient_tree.borrow().is_none());
+        });
+        window.render_frame(cx);
+        let data = desktop.read(cx).data.clone().unwrap();
+        assert!(Arc::ptr_eq(desktop.read(cx).data.as_ref().unwrap(), &data));
+        window.click("workspace-overview", cx);
+        window.render_frame(cx);
+        assert!(Arc::ptr_eq(desktop.read(cx).data.as_ref().unwrap(), &data));
+    }).unwrap();
+}
+
 #[::core::prelude::v1::test]
 fn sidebar_catalog_and_pending_title_keep_two_distinct_entries_and_arguments() {
     assert_eq!(SidebarTab::ALL.len(), 2);
@@ -401,7 +451,7 @@ fn ui_polish_toolbar_groups_views_and_window_enter(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn ui_polish_roi_tools_only_expand_for_selected_row_in_patient_sidebar(cx: &mut TestAppContext) {
+fn roi_selection_keeps_tools_in_context_menu(cx: &mut TestAppContext) {
     let (handle, desktop) = setup_sidebar(cx, true);
     cx.update_window(handle, |_, window, cx| {
         let ticket = desktop.update(cx, |view, cx| {
@@ -415,16 +465,44 @@ fn ui_polish_roi_tools_only_expand_for_selected_row_in_patient_sidebar(cx: &mut 
         assert!(window.try_find("roi-solo-0-0").is_none());
         assert!(window.try_find("roi-locate-1").is_none());
         window.click("roi-select-0", cx);
-        assert!(window.find("roi-solo-0-0").visible());
+        assert!(window.try_find("roi-solo-0-0").is_none());
         assert!(window.try_find("roi-solo-1-0").is_none());
         window.click("roi-select-1", cx);
         assert!(window.try_find("roi-solo-0-0").is_none());
-        assert!(window.find("roi-locate-1").visible());
+        assert!(window.try_find("roi-locate-1").is_none());
         let view = desktop.read(cx);
         assert_eq!(view.selected_roi.as_ref(), Some(&view.rois[1].id));
         assert!(view.rois.iter().all(|roi| roi.visible == [false; 3] && !roi.dvh_selected));
         assert!(view.requests.is_current(5, &ticket));
         assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+        window.right_click("roi-select-0", cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("popup-menu").visible());
+        window.within("popup-menu").click(1usize, cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let view = desktop.read(cx);
+        assert_eq!(view.selected_roi.as_ref(), Some(&view.rois[0].id));
+        assert!(view.rois[0].visible[0]);
+        assert!(view.rois[1..].iter().all(|roi| !roi.visible[0]));
+        window.right_click("roi-select-1", cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("popup-menu").click(4usize, cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("roi-color-1").visible());
+        let view = desktop.read(cx);
+        assert_eq!(view.selected_roi.as_ref(), Some(&view.rois[1].id));
     }).unwrap();
 }
 
@@ -501,6 +579,7 @@ fn dose_radios_only_change_units_and_sidebar_switch_keeps_unsubmitted_draft(cx: 
         }
         for index in 0..7 {
             assert_eq!(window.find(format!("dose-{index}")).checked(), Some(true));
+            assert!(window.try_find(format!("dose-apply-{index}")).is_none());
         }
         window.click("dose-0", cx);
         assert_eq!(window.find("dose-0").checked(), Some(false));

@@ -14,7 +14,7 @@ impl WorkspaceTab {
         (Self::Structures, "workspace-structures", "结构"),
         (Self::Dose, "workspace-dose", "剂量与 DVH"),
         (Self::ThreeD, "workspace-3d", "3D"),
-        (Self::Data, "workspace-data", "数据"),
+        (Self::Data, "workspace-data", "患者数据管理"),
     ];
 
     fn index(self) -> usize {

@@ -13,6 +13,7 @@ pub(crate) struct DisplayNode {
     pub children: Vec<DisplayNode>,
 }
 
+#[cfg(test)]
 impl DisplayNode {
     /// 仅聚合本节点和真实后代，不沿 PLAN/DOSE 的祖先寻找结构。
     pub fn contains_loaded_struct(&self) -> bool {

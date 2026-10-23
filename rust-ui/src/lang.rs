@@ -96,6 +96,12 @@ impl PartialEq<&str> for Message {
 }
 
 const TEXT: &[(&str, &str, &str)] = &[
+    ("患者数据管理", "患者数据管理", "Patient Data"),
+    ("当前 CT 与目录中的 RT 数据；层级按声明的引用组织。", "当前 CT 与目录中的 RT 数据；层级按声明的引用组织。", "Current CT and indexed RT files, organized by declared references."),
+    ("来源目录", "来源目录", "Source folder"),
+    ("合成演示（无来源文件）", "合成演示（无来源文件）", "Synthetic demo (no source files)"),
+    ("文件", "文件", "File"),
+    ("加载此对象", "加载此对象", "Load object"),
     (
         "步长已更改 · 按 Enter 重新计算已勾选的 ROI",
         "步长已更改 · 按 Enter 重新计算已勾选的 ROI",
@@ -294,6 +300,16 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("平移", "平移", "Pan"),
     ("窗位", "窗位", "Window/level"),
     ("应用", "应用", "Apply"),
+    ("修改颜色", "修改颜色", "Change color"),
+    ("网格最大剂量", "网格最大剂量", "Grid maximum dose"),
+    ("剂量网格", "剂量网格", "Dose grid"),
+    ("体素间距", "体素间距", "Voxel spacing"),
+    ("分次数", "分次数", "Fractions"),
+    ("暂无 Beam 信息", "暂无 Beam 信息", "No Beam information available"),
+    ("标称能量", "标称能量", "Nominal energy"),
+    ("起始机架角", "起始机架角", "Initial gantry angle"),
+    ("控制点数", "控制点数", "Control points"),
+    ("修改数值后按 Enter 提交", "修改数值后按 Enter 提交", "Press Enter to apply edited values"),
     ("取消任务", "取消任务", "Cancel tasks"),
     ("关闭", "关闭", "Close"),
     ("暂无影像数据", "暂无影像数据", "No image data"),

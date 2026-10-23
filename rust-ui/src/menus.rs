@@ -165,7 +165,7 @@ fn build_menus(state: MenuState) -> Vec<Menu> {
                 MenuItem::action(label("剂量与 DVH", "Dose & DVH"), WorkspaceDose)
                     .checked(state.tab == WorkspaceTab::Dose),
                 MenuItem::action("3D", WorkspaceThreeD).checked(state.tab == WorkspaceTab::ThreeD),
-                MenuItem::action(label("数据", "Data"), WorkspaceData)
+                MenuItem::action(label("患者数据管理", "Patient Data"), WorkspaceData)
                     .checked(state.tab == WorkspaceTab::Data),
             ])),
             MenuItem::submenu(Menu::new(label("布局", "Layout")).items(vec![

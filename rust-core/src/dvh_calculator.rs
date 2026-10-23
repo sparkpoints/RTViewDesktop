@@ -301,13 +301,7 @@ fn compute_local_histograms(
         ));
     }
     let dose_grid = data.dose_grid.as_ref().ok_or(CoreError::NoDose)?;
-    let mut max_dose = 0.0f32;
-    for (i, &dose) in dose_grid.iter().enumerate() {
-        if i % 4096 == 0 {
-            check_cancel(cancel)?;
-        }
-        max_dose = max_dose.max(dose);
-    }
+    let max_dose = data.maximum_dose(cancel)?;
     let n_bins = (max_dose / dose_step).ceil();
     if !n_bins.is_finite() || n_bins > 10_000_000.0 {
         return Err(CoreError::InvalidArgument(

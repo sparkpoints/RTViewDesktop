@@ -110,6 +110,11 @@ pub struct StudyStore {
 }
 
 impl StudyStore {
+    /// 导入目录；合成演示不关联文件系统来源。
+    pub fn source_folder(&self) -> Option<&str> {
+        self.folder.as_deref()
+    }
+
     pub fn rt_objects(&self) -> &[RtObjectInfo] {
         &self.objects
     }
@@ -335,6 +340,7 @@ impl StudySession {
                 },
             ]),
             dose_grid: Some(Arc::new(dose)),
+            dose_maximum: Default::default(),
             total_dose: 34.0,
             pixel_spacing: (1.0, 1.0, 1.0),
             origin: (0.0, 0.0, 0.0),

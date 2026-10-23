@@ -43,6 +43,24 @@ fn compare(data: &DicomData) -> Vec<DvhCurve> {
 }
 
 #[test]
+fn cached_maximum_tracks_grid_replacement_and_copy_on_write() {
+    let mut data = (*StudySession::demo().snapshot()).clone();
+    compare(&data);
+    let original = data.clone();
+    Arc::make_mut(data.dose_grid.as_mut().unwrap()).fill(90.0);
+    data.total_dose = 0.0; // 显示摘要不作为 DVH 分箱的权威值。
+    compare(&data);
+    compare(&original);
+    data.dose_grid = Some(Arc::new(ndarray::Array3::from_elem((6, 7, 8), 12.0)));
+    compare(&data);
+    // 仅剩一个强引用时，make_mut 仍必须使 Weak 缓存失效。
+    Arc::make_mut(data.dose_grid.as_mut().unwrap()).fill(110.0);
+    compare(&data);
+    let ids: Vec<_> = data.rois.iter().map(|roi| data.roi_id(roi)).collect();
+    assert_eq!(compute_dvh(&data, &ids, 0.07, &AtomicBool::new(true), |_| panic!("cancelled")), Err(CoreError::Cancelled));
+}
+
+#[test]
 fn contours_use_union_clipping_and_empty_curve_semantics() {
     let mut data = (*StudySession::demo().snapshot()).clone();
     let rois = Arc::make_mut(&mut data.rois);
