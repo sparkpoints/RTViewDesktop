@@ -41,7 +41,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex, Weak, atomic::Ordering},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -207,6 +207,16 @@ impl ImageOwner {
 struct PaintedSlice {
     frame: Arc<SliceFrame>,
     trace: RequestTrace,
+}
+
+/// 覆盖层轮廓的屏幕坐标缓存：frame 与视图变换均未变时复用已变换的屏幕点，
+/// 避免每帧对全部轮廓点重复 image_to_screen 与 Vec 分配。
+/// 持弱引用：不延长帧生命周期，退役帧仍按既有规则回收。
+struct OverlayScreenCache {
+    frame: Weak<SliceFrame>,
+    transform: ViewTransform,
+    roi_points: Vec<Vec<[f32; 2]>>,
+    dose_points: Vec<Vec<[f32; 2]>>,
 }
 
 struct UploadedImage {
@@ -739,6 +749,7 @@ pub struct Desktop {
     slice_status: [SliceStatus; 3],
     frame_traces: [RequestTrace; 3],
     painted_frames: Rc<RefCell<[Option<PaintedSlice>; 3]>>,
+    overlay_screen_cache: Rc<RefCell<[Option<OverlayScreenCache>; 3]>>,
     paint_revisions: [Rc<Cell<u64>>; 3],
     cache: Arc<Mutex<SliceCache>>,
     meshes: Vec<(RoiId, Arc<Wireframe>)>,
@@ -1363,6 +1374,7 @@ impl Desktop {
             slice_status: [SliceStatus::Idle; 3],
             frame_traces: std::array::from_fn(|_| RequestTrace::default()),
             painted_frames: Rc::new(RefCell::new(std::array::from_fn(|_| None))),
+            overlay_screen_cache: Rc::new(RefCell::new(std::array::from_fn(|_| None))),
             paint_revisions: std::array::from_fn(|_| Rc::new(Cell::new(0))),
             cache: Arc::new(Mutex::new(SliceCache::new())),
             meshes: Vec::new(),
@@ -1425,6 +1437,7 @@ impl Desktop {
         self.cursor_patient = None;
         self.frames = std::array::from_fn(|_| None);
         *self.painted_frames.borrow_mut() = std::array::from_fn(|_| None);
+        *self.overlay_screen_cache.borrow_mut() = std::array::from_fn(|_| None);
         for revision in &self.paint_revisions {
             revision.set(revision.get().wrapping_add(1));
         }

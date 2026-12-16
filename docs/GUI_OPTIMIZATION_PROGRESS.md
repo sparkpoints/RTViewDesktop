@@ -11,6 +11,7 @@
 |---|---|---|
 | P0 交互性能优化 | ✅ 完成（代码 + 测试全绿） | save_prefs 防抖异步化、DVH 绘图逐曲线增量缓存、曲线流渲染节流；见下「P0 已做项」 |
 | 性能优化第二批 | ✅ 完成（代码 + 测试全绿） | rayon 跨 ROI DVH 并行、worker 数自适应、3D 线框并行生成；见下「性能优化第二批已做项」 |
+| 性能优化第三批 | ✅ 完成（代码 + 测试全绿） | 2D overlay 屏幕空间缓存（弱引用帧 + 变换复用）、roi_styles O(1) 查找；见下「性能优化第三批已做项」 |
 | P1 右侧动态模块面板 | ✅ 完成（代码 + 测试全绿） | 见下「P1 已做项」 |
 | P2 左侧数据树增强 | ✅ 完成（代码 + 测试全绿） | 树模型缓存（引用代计数）、键盘导航、对象详情面板、引用链连带；见下「P2 已做项」 |
 | P3 主窗口/面板设置优化 | ✅ 完成（代码 + 测试全绿） | 折叠条、宽度记忆（持久化）、快捷键、WorkspaceState 统一落盘；见下「P3 已做项」 |
@@ -48,7 +49,7 @@
 2. **per_curve 失效靠 stamp + curves_reset 双保险**：显示设置（微分/相对剂量/相对体积）与 max_dose 任一变即整体重算；所有 `curves.clear()` 路径均已配对 `curves_reset`，曲线索引在批次内稳定（只追加），故 per_curve 按索引缓存安全。
 3. **节流只作用于 Curve 事件**：`suppress_curve_notify` 仅跳过末尾 `cx.notify()`，trace 标记与状态字段照常；DvhDone/cancel/TaskFailed/stale 路径不受影响。测试断言 state 而非 notify，节流对既有测试安全。
 4. **PrefsWriter 线程生命周期**：随 `Desktop` drop 退出（tx drop → 写完最后一批 → 线程返回）；`Drop` 中先 `tx = None` 再 join，避免死锁且保证退出时偏好不丢。`settings::save(lang)`（菜单切语言）仍为同步一次性写入，未改。
-5. **P0 未动**：`plot.rs`/`dvh_stats.rs` 数学、2D overlay 逐帧变换——rayon DVH 并行、worker 自适应、3D 线框并行已由「性能优化第二批」完成；overlay 屏幕空间缓存与隐藏时保留 painted_frames 仍属后续。
+5. **P0 未动**：`plot.rs`/`dvh_stats.rs` 数学、2D overlay 逐帧变换——rayon DVH 并行、worker 自适应、3D 线框并行已由「性能优化第二批」完成；overlay 屏幕空间缓存已由「性能优化第三批」完成，「隐藏时保留 painted_frames」经评估否决（与退役帧回收不变量冲突，见第三批决策记录）。
 
 ## 性能优化第二批已做项（2026-12-16，代码 + 测试全绿；rayon 并行与 worker 自适应）
 
@@ -68,6 +69,25 @@
 4. **worker 自适应**：测试均显式 `CpuPool::new(7, 1)` 等，不受 `default_worker_count` 影响；生产/冒烟按机器核数。
 5. **rayon 全局池**：DVH（core）与线框（ui）共享 rayon 全局池（惰性、核数线程）；CpuPool worker 仅作驱动，无嵌套死锁。
 6. `prepare_dvh_histograms`（RT-011 实验路径）同享并行：Indices 变体全量驻留内存至回调结束（默认 Volumes 路径每 ROI 仅 bin_count×4B，可忽略）。
+
+## 性能优化第三批已做项（2026-12-16，代码 + 测试全绿；2D overlay 屏幕空间缓存）
+
+针对「切换结构/DVH/3D、选择 ROI、DVH 计算期间」的残留延迟：覆盖层每帧对全部 ROI/剂量轮廓点重复 `image_to_screen` 并分配 Vec，且 ROI 样式为 O(ROIs) 线性查找。本批消除这两处每帧重复工作。
+
+### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `rust-ui/src/app.rs` | ① 新增 `OverlayScreenCache`（`Weak<SliceFrame>` + `ViewTransform` + `roi_points`/`dose_points` 屏幕点阵，与 `frame.geometry` 轮廓平行）与 `Desktop.overlay_screen_cache: Rc<RefCell<[Option<OverlayScreenCache>; 3]>>`（每轴单槽，最后使用 wins）。② `invalidate()` 同步清空缓存（数据变化时释放引用、防 stale 回退）。 |
+| `rust-ui/src/slice_view.rs` | ① `roi_styles` 由 `Vec` 线性 `find` 改为 `HashMap<RoiId, (Rgb, bool)>` O(1) 查找。② overlay 闭包：`frame`（弱引用 upgrade + `Arc::ptr_eq`）与 `transform`（bounds/image_size/zoom/pan）均未变时复用缓存点阵，失配才以 `image_to_screen` 重建（同一数学函数，语义不变）；剂量等值线可见性过滤逻辑不变（点可缓存，过滤留在绘制循环）。十字线/文本/trace 未动。 |
+
+### 性能第三批关键决策记录（接手勿回退）
+
+1. **缓存必须持弱引用**：`OverlayScreenCache.frame` 为 `Weak<SliceFrame>`——持强引用会延长帧生命周期，违反 `retired_slice_frame_releases_only_frames_no_longer_displayed` 强制的「退役帧必须回收 atlas 条目」不变量（该测试在 `frames[0]=None` + 切模式后断言 `!has_image_atlas_entry` 且 `uploaded_images.is_empty()`）。
+2. **隐藏时不保留 painted_frames（评估后否决）**：原计划 `sync_viewer_demand` 隐藏时保留 painted_frames 以加速重显——但 painted 的强引用同样阻止回收（同上测试失败），且无实际收益：`frames[axis]` 隐藏时从不清空、candidate 恒派生自 `frames[axis]`，保留 painted 不改变重显路径。「重显零重变换」收益已由 overlay 缓存覆盖（帧被 `frames[axis]` 持活，弱引用 upgrade 成功即命中）。
+3. **缓存键 = (frame Arc 指针, ViewTransform)**：`ViewTransform` 派生 PartialEq 且字段恒有限（`new` 对 zoom/pan 消毒），`==` 安全；帧按 `Arc::ptr_eq` 比较（SliceFrame 不可变）。不用 ImageKey 作键（visible_rois 多变，会造成无谓失效）。
+4. **失效点**：`invalidate()` 必清（数据变化 + 释放内存）；切片/缩放/平移/边界变化由指针或 transform 失配自动重建；ROI 可见性变化触发新切片请求（visible_rois 属 ImageKey）→ 新帧 → 自动重建。stale 判定必须先于点阵使用（`get_or_insert_with` 新建槽位后必须重建点阵，否则空点阵索引 panic——首批实现踩坑）。
+5. **单槽缓存足够**：每轴一槽、最后使用 wins；点阵有界（每轴一帧轮廓），帧被替换时旧点阵随旧条目释放。
 
 ## P1 已做项（全部可编译）
 
@@ -219,8 +239,8 @@ cargo test -p rtview-desktop --locked 2>&1 | grep -E "test result|FAILED"
 # 预期：186 passed; 0 failed; 1 ignored（另 main 二进制 5 passed）
 ```
 
-**下一步（P0–P5 已完成）**：
-1. （可选）**性能后续**：2D overlay 屏幕空间缓存、隐藏视图保留 painted_frames（当前隐藏即清空，重新显示需重绘）。
+**下一步（P0–P5 与性能三批已完成）**：
+1. （可选）**性能后续**：overlay 屏幕空间缓存已由第三批完成；「隐藏视图保留 painted_frames」已评估否决（与退役帧回收不变量冲突，且 `frames[axis]` 隐藏时保留、无收益）。剩余可选：`uploaded_images` 无容量上限（仅 close/release 时 drain），长会话多帧历史可考虑 LRU 淘汰。
 2. （可选）**文件级导入进度**：需 rust-core 解析器插桩（见「P4 关键决策记录」第 3 条）。
 3. （可选）**患者列表增强**：拖拽排序、per-patient ROI 显示状态保留（当前切换患者时 ROI 显示状态重置，与跨研究语义一致）。
 4. （可选）**ROI 编辑持久化**：当前复制/删除仅内存工作副本，切换 RT 即丢弃；如需落盘需扩展 session 写回 RTSTRUCT（与 SFRT 写回路径合并评估）。

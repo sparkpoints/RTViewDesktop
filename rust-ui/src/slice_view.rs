@@ -199,11 +199,12 @@ impl Desktop {
                 .size_full(),
             );
 
-        let roi_styles: Vec<_> = self
+        let roi_styles: HashMap<RoiId, _> = self
             .rois
             .iter()
-            .map(|r| (r.id.clone(), r.color, r.visible[0]))
+            .map(|r| (r.id.clone(), (r.color, r.visible[0])))
             .collect();
+        let overlay_cache = self.overlay_screen_cache.clone();
         let doses = self.doses.clone();
         let selected = self.selected_roi.clone();
         // 模块联动关注集：每帧重算，折叠即消失。
@@ -231,42 +232,82 @@ impl Desktop {
                     view.zoom,
                     view.pan,
                 );
-                for contour in &frame.geometry.roi_contours {
-                    if let Some((_, color, true)) =
-                        roi_styles.iter().find(|(id, _, _)| *id == contour.id)
-                    {
-                        let points: Vec<_> = contour
-                            .points
+                {
+                    let mut cache = overlay_cache.borrow_mut();
+                    let stale = match cache[axis].as_ref() {
+                        Some(entry) => {
+                            let replaced = match entry.frame.upgrade() {
+                                Some(current) => !Arc::ptr_eq(&current, frame),
+                                None => true,
+                            };
+                            replaced || entry.transform != transform
+                        }
+                        None => true,
+                    };
+                    if stale {
+                        let entry = cache[axis].get_or_insert_with(|| OverlayScreenCache {
+                            frame: Arc::downgrade(frame),
+                            transform,
+                            roi_points: Vec::new(),
+                            dose_points: Vec::new(),
+                        });
+                        entry.frame = Arc::downgrade(frame);
+                        entry.transform = transform;
+                        entry.roi_points = frame
+                            .geometry
+                            .roi_contours
                             .iter()
-                            .map(|p| transform.image_to_screen(*p))
+                            .map(|c| {
+                                c.points
+                                    .iter()
+                                    .map(|p| transform.image_to_screen(*p))
+                                    .collect()
+                            })
                             .collect();
-                        draw::path(
-                            window,
-                            &points,
-                            draw::color(*color),
-                            if selected.as_ref() == Some(&contour.id)
-                                || focused.contains(&contour.id)
-                            {
-                                2.8
-                            } else {
-                                1.5
-                            },
-                        );
+                        entry.dose_points = frame
+                            .geometry
+                            .dose_contours
+                            .iter()
+                            .map(|c| {
+                                c.points
+                                    .iter()
+                                    .map(|p| transform.image_to_screen(*p))
+                                    .collect()
+                            })
+                            .collect();
                     }
-                }
-                for contour in &frame.geometry.dose_contours {
-                    if doses
-                        .percentages
-                        .iter()
-                        .enumerate()
-                        .any(|(i, p)| *p == contour.percentage && doses.visible[i])
-                    {
-                        let points: Vec<_> = contour
-                            .points
+                    // stale 为假时槽位必已存在且点阵有效；为真时上方刚写入。
+                    let entry = cache[axis].as_ref().unwrap();
+                    for (index, contour) in frame.geometry.roi_contours.iter().enumerate() {
+                        if let Some((color, true)) = roi_styles.get(&contour.id) {
+                            draw::path(
+                                window,
+                                &entry.roi_points[index],
+                                draw::color(*color),
+                                if selected.as_ref() == Some(&contour.id)
+                                    || focused.contains(&contour.id)
+                                {
+                                    2.8
+                                } else {
+                                    1.5
+                                },
+                            );
+                        }
+                    }
+                    for (index, contour) in frame.geometry.dose_contours.iter().enumerate() {
+                        if doses
+                            .percentages
                             .iter()
-                            .map(|p| transform.image_to_screen(*p))
-                            .collect();
-                        draw::path(window, &points, draw::color(contour.color), 1.);
+                            .enumerate()
+                            .any(|(i, p)| *p == contour.percentage && doses.visible[i])
+                        {
+                            draw::path(
+                                window,
+                                &entry.dose_points[index],
+                                draw::color(contour.color),
+                                1.,
+                            );
+                        }
                     }
                 }
                 if status == SliceStatus::Ready && requested.as_ref() == Some(&frame.key) {
