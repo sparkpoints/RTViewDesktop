@@ -318,6 +318,14 @@ struct Loaded {
     objects: Vec<RtObjectInfo>,
     dose_disabled: bool,
 }
+/// P4-3：患者列表条目——保留已加载会话与快照，支持多患者间切换。
+struct PatientEntry {
+    name: String,
+    session: Arc<Mutex<StudySession>>,
+    snapshot: Arc<DicomData>,
+    objects: Vec<RtObjectInfo>,
+    dose_disabled: bool,
+}
 struct ProjectionResult {
     projected: Vec<Projected>,
     mesh_bounds: HashMap<RoiId, BoundingBox>,
@@ -669,6 +677,9 @@ pub struct Desktop {
     loading: bool,
     /// P4-1：导入队列——加载期间确认的目录，当前加载结束后按序处理。
     pending_loads: Vec<String>,
+    /// P4-3：多患者列表与当前患者下标；session/data 仍是当前患者的派生状态。
+    patients: Vec<PatientEntry>,
+    current: Option<usize>,
     computing_dvh: bool,
     exporting: bool,
     uploaded_images: Rc<RefCell<HashMap<ImageId, UploadedImage>>>,
@@ -694,6 +705,23 @@ fn loaded(
         objects,
         dose_disabled: false,
     })
+}
+
+/// P4-3：判断两个会话是否指向同一底层 store（同一患者/重复导入），用于患者列表就地更新。
+fn same_session_store(
+    old: Option<&Arc<Mutex<StudySession>>>,
+    next: &Arc<Mutex<StudySession>>,
+) -> bool {
+    let Some(old) = old else {
+        return false;
+    };
+    if Arc::ptr_eq(old, next) {
+        return true;
+    }
+    old.lock()
+        .ok()
+        .zip(next.lock().ok())
+        .is_some_and(|(old, next)| Arc::ptr_eq(old.store(), next.store()))
 }
 
 fn selection_for(current: &RtSelection, modality: &str, uid: Option<String>) -> RtSelection {
@@ -1014,6 +1042,22 @@ impl Desktop {
     }
 
     fn close_patient(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // P4-3：多患者时关闭当前患者并切换相邻项；单患者或加载中仍全清。
+        if !self.loading {
+            if let Some(index) = self.current {
+                if self.patients.len() > 1 {
+                    self.patients.remove(index);
+                    self.current = None;
+                    let next = index.min(self.patients.len() - 1);
+                    self.switch_patient(next, cx);
+                    self.status = Message::new("已关闭患者", "Patient closed");
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.current = None;
+        self.patients.clear();
         self.invalidate(true);
         // 已运行的旧切片可能继续写其缓存；新研究使用独立实例。
         self.cache = Arc::new(Mutex::new(SliceCache::new()));
@@ -1248,6 +1292,8 @@ impl Desktop {
             last_pointer: None,
             loading: false,
             pending_loads: Vec::new(),
+            patients: Vec::new(),
+            current: None,
             computing_dvh: false,
             exporting: false,
             uploaded_images: Rc::new(RefCell::new(HashMap::new())),
@@ -1539,124 +1585,12 @@ impl Desktop {
                 self.loading = false;
                 match result {
                     Ok(study) => {
-                        self.invalidate(false);
-                        let same_store = self.session.as_ref().is_some_and(|old| {
-                            if Arc::ptr_eq(old, &study.session) {
-                                return true;
-                            }
-                            old.lock()
-                                .ok()
-                                .zip(study.session.lock().ok())
-                                .is_some_and(|(old, next)| Arc::ptr_eq(old.store(), next.store()))
-                        });
-                        let same_structure = same_store
-                            && self.data.as_ref().is_some_and(|old| {
-                                old.struct_uid == study.snapshot.struct_uid
-                                    && old.rt_content_revisions[0]
-                                        == study.snapshot.rt_content_revisions[0]
-                            });
-                        let previous: HashMap<_, _> = self
-                            .rois
-                            .iter()
-                            .filter(|_| same_structure)
-                            .map(|r| (r.id.clone(), (r.color, r.visible, r.dvh_selected)))
-                            .collect();
-                        self.color_subscriptions.clear();
-                        self.rois = study
-                            .snapshot
-                            .rois
-                            .iter()
-                            .map(|roi| {
-                                let id = study.snapshot.roi_id(roi);
-                                let (color, visible, dvh_selected) = previous
-                                    .get(&id)
-                                    .copied()
-                                    .unwrap_or((roi.color, [false; 3], false));
-                                RoiView {
-                                    id,
-                                    name: roi.name.clone(),
-                                    color,
-                                    visible,
-                                    dvh_selected,
-                                    picker: None,
-                                }
-                            })
-                            .collect();
-                        let same_image = self.data.as_ref().is_some_and(|old| {
-                            Arc::ptr_eq(&old.pixel_data, &study.snapshot.pixel_data)
-                        });
-                        if !same_image {
-                            self.voxel = [
-                                study.snapshot.width / 2,
-                                study.snapshot.height / 2,
-                                study.snapshot.slice_count / 2,
-                            ];
-                            self.views.iter_mut().for_each(ViewTransform::reset);
-                        }
-                        for (axis, view) in self.views.iter_mut().enumerate() {
-                            let dims = view_math::view_size(
-                                ORIENTATIONS[axis],
-                                [
-                                    study.snapshot.width,
-                                    study.snapshot.height,
-                                    study.snapshot.slice_count,
-                                ],
-                            );
-                            view.image_size = [dims[0] as f32, dims[1] as f32];
-                        }
-                        self.selection = resolved_selection(&study.snapshot, study.dose_disabled);
-                        self.data = Some(study.snapshot);
-                        self.session = Some(study.session);
-                        self.objects = study.objects;
-                        self.tree_model.invalidate();
-                        // 树重建后旧焦点/详情索引失效，清除避免指向不存在的行。
-                        self.tree_focus = None;
-                        self.tree_detail = None;
-                        if !same_structure {
-                            self.meshes.clear();
-                            self.mesh_bounds.clear();
-                            self.bbox = None;
-                        }
-                        if !same_store {
-                            let query = self.roi_explorer.query.clone();
-                            self.roi_explorer = RoiExplorer::default();
-                            self.roi_explorer.query = query;
-                            self.spatial_focus = None;
-                        }
-                        let data = self.data.as_ref().unwrap();
-                        let changed = self.roi_explorer.bind_source(
-                            &data.ct_content_revision,
-                            &data.struct_uid,
-                            data.rt_content_revisions[0].as_deref().unwrap_or(""),
-                        );
-                        if changed || !same_store {
-                            self.display_collapsed.clear();
-                        }
-                        if changed
-                            || self
-                                .selected_roi
-                                .as_ref()
-                                .is_some_and(|id| data.roi(id).is_none())
-                        {
-                            self.selected_roi = None;
-                        }
-                        self.update_spatial_focus();
-                        self.camera.reset();
-                        self.status = "数据已加载 · 三视图滚轮翻片，点击联动十字线".into();
-                        // P4-1：导入队列非空时跳过当前研究的切片/线框请求，直接开始下一次加载。
+                        // P4-3：同步患者列表条目后应用加载结果；队列非空时跳过当前研究的切片/线框请求。
+                        self.sync_patient_entry(&study);
+                        let queue_pending = !self.pending_loads.is_empty();
+                        self.apply_loaded(study, !queue_pending, cx);
                         if let Some(next) = self.dequeue_load() {
                             self.load_folder(next, cx);
-                        } else {
-                            self.request_slices();
-                            self.request_projection();
-                            if self.rois.iter().any(|roi| roi.dvh_selected)
-                                && self
-                                    .data
-                                    .as_ref()
-                                    .is_some_and(|data| data.dose_grid.is_some())
-                            {
-                                self.compute_dvh(cx);
-                            }
                         }
                     }
                     Err(error) => {
@@ -2271,6 +2205,187 @@ impl Desktop {
             );
         }
         indicators
+    }
+
+    /// P4-3：将成功加载的研究应用到当前患者视图；request_viewers 为 false 时跳过切片/线框/DVH 请求。
+    fn apply_loaded(&mut self, study: Loaded, request_viewers: bool, cx: &mut Context<Self>) {
+        self.invalidate(false);
+        let same_store = same_session_store(self.session.as_ref(), &study.session);
+        let same_structure = same_store
+            && self.data.as_ref().is_some_and(|old| {
+                old.struct_uid == study.snapshot.struct_uid
+                    && old.rt_content_revisions[0] == study.snapshot.rt_content_revisions[0]
+            });
+        let previous: HashMap<_, _> = self
+            .rois
+            .iter()
+            .filter(|_| same_structure)
+            .map(|r| (r.id.clone(), (r.color, r.visible, r.dvh_selected)))
+            .collect();
+        self.color_subscriptions.clear();
+        self.rois = study
+            .snapshot
+            .rois
+            .iter()
+            .map(|roi| {
+                let id = study.snapshot.roi_id(roi);
+                let (color, visible, dvh_selected) = previous
+                    .get(&id)
+                    .copied()
+                    .unwrap_or((roi.color, [false; 3], false));
+                RoiView {
+                    id,
+                    name: roi.name.clone(),
+                    color,
+                    visible,
+                    dvh_selected,
+                    picker: None,
+                }
+            })
+            .collect();
+        let same_image = self
+            .data
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(&old.pixel_data, &study.snapshot.pixel_data));
+        if !same_image {
+            self.voxel = [
+                study.snapshot.width / 2,
+                study.snapshot.height / 2,
+                study.snapshot.slice_count / 2,
+            ];
+            self.views.iter_mut().for_each(ViewTransform::reset);
+        }
+        for (axis, view) in self.views.iter_mut().enumerate() {
+            let dims = view_math::view_size(
+                ORIENTATIONS[axis],
+                [
+                    study.snapshot.width,
+                    study.snapshot.height,
+                    study.snapshot.slice_count,
+                ],
+            );
+            view.image_size = [dims[0] as f32, dims[1] as f32];
+        }
+        self.selection = resolved_selection(&study.snapshot, study.dose_disabled);
+        self.data = Some(study.snapshot);
+        self.session = Some(study.session);
+        self.objects = study.objects;
+        self.tree_model.invalidate();
+        // 树重建后旧焦点/详情索引失效，清除避免指向不存在的行。
+        self.tree_focus = None;
+        self.tree_detail = None;
+        if !same_structure {
+            self.meshes.clear();
+            self.mesh_bounds.clear();
+            self.bbox = None;
+        }
+        if !same_store {
+            let query = self.roi_explorer.query.clone();
+            self.roi_explorer = RoiExplorer::default();
+            self.roi_explorer.query = query;
+            self.spatial_focus = None;
+        }
+        let data = self.data.as_ref().unwrap();
+        let changed = self.roi_explorer.bind_source(
+            &data.ct_content_revision,
+            &data.struct_uid,
+            data.rt_content_revisions[0].as_deref().unwrap_or(""),
+        );
+        if changed || !same_store {
+            self.display_collapsed.clear();
+        }
+        if changed
+            || self
+                .selected_roi
+                .as_ref()
+                .is_some_and(|id| data.roi(id).is_none())
+        {
+            self.selected_roi = None;
+        }
+        self.update_spatial_focus();
+        self.camera.reset();
+        self.status = "数据已加载 · 三视图滚轮翻片，点击联动十字线".into();
+        if request_viewers {
+            self.request_slices();
+            self.request_projection();
+            if self.rois.iter().any(|roi| roi.dvh_selected)
+                && self
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.dose_grid.is_some())
+            {
+                self.compute_dvh(cx);
+            }
+        }
+    }
+
+    /// P4-3：同步患者列表条目——同 store 就地更新，异 store 追加新条目并置为当前。
+    fn sync_patient_entry(&mut self, study: &Loaded) {
+        if same_session_store(self.session.as_ref(), &study.session) {
+            if let Some(index) = self.current {
+                if let Some(entry) = self.patients.get_mut(index) {
+                    entry.session = study.session.clone();
+                    entry.snapshot = study.snapshot.clone();
+                    entry.objects = study.objects.clone();
+                    entry.dose_disabled = study.dose_disabled;
+                    return;
+                }
+            }
+        }
+        let name = study.snapshot.patient_name.clone();
+        self.patients.push(PatientEntry {
+            name,
+            session: study.session.clone(),
+            snapshot: study.snapshot.clone(),
+            objects: study.objects.clone(),
+            dose_disabled: study.dose_disabled,
+        });
+        self.current = Some(self.patients.len() - 1);
+    }
+
+    /// P4-3：切换到指定下标的患者，从保留条目重建当前视图。
+    fn switch_patient(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.current == Some(index) || index >= self.patients.len() {
+            return;
+        }
+        let study = {
+            let entry = &self.patients[index];
+            Loaded {
+                session: entry.session.clone(),
+                snapshot: entry.snapshot.clone(),
+                objects: entry.objects.clone(),
+                dose_disabled: entry.dose_disabled,
+            }
+        };
+        self.current = Some(index);
+        self.apply_loaded(study, true, cx);
+        cx.notify();
+    }
+
+    /// P4-3：关闭指定下标的患者；当前患者切相邻项，最后一个走全清流程。
+    fn close_patient_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.patients.len() {
+            return;
+        }
+        let was_current = self.current == Some(index);
+        if was_current && self.loading {
+            return;
+        }
+        self.patients.remove(index);
+        if self.patients.is_empty() {
+            self.close_patient(window, cx);
+            return;
+        }
+        if was_current {
+            self.current = None;
+            let next = index.min(self.patients.len() - 1);
+            self.switch_patient(next, cx);
+        } else if let Some(current) = self.current {
+            if current > index {
+                self.current = Some(current - 1);
+            }
+        }
+        cx.notify();
     }
 
     fn visible_bbox(&self) -> Option<BoundingBox> {
@@ -5191,6 +5306,49 @@ impl Desktop {
             .into_any_element()
     }
 
+    /// P4-3：患者列表——点击切换当前患者，× 关闭对应患者。
+    fn patient_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = div().id("patient-list").flex().flex_col().gap_1();
+        for (index, patient) in self.patients.iter().enumerate() {
+            let current = self.current == Some(index);
+            let mut row = div()
+                .id(format!("patient-row-{index}"))
+                .flex()
+                .items_center()
+                .gap_1()
+                .bg(rgb(if current { 0x2c3a4f } else { 0x252d39 }))
+                .rounded_sm()
+                .px_2()
+                .py_1();
+            let switch = div()
+                .id(format!("patient-switch-{index}"))
+                .flex_1()
+                .min_w_0()
+                .cursor_pointer()
+                .text_sm()
+                .truncate()
+                .child(patient.name.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_patient(index, cx);
+                    cx.notify();
+                }));
+            #[cfg(test)]
+            let switch = switch.test_support();
+            row = row.child(switch);
+            row = row.child(
+                button(format!("patient-close-{index}"), "×", false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.close_patient_at(index, window, cx);
+                    },
+                )),
+            );
+            list = list.child(row);
+        }
+        #[cfg(test)]
+        let list = list.test_support();
+        list.into_any_element()
+    }
+
     fn patient_info(&self) -> AnyElement {
         let mut summary = div().id("patient-info").flex().flex_col().gap_1();
         if let Some(data) = &self.data {
@@ -5836,8 +5994,12 @@ impl Desktop {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap_3()
-            .child(self.patient_info());
+            .gap_3();
+        // P4-3：加载多个患者时显示患者列表。
+        if !self.patients.is_empty() {
+            sidebar = sidebar.child(self.patient_list(cx));
+        }
+        sidebar = sidebar.child(self.patient_info());
         let ct = self.data.as_ref().map_or_else(
             || self.s().text("暂无影像数据").to_owned(),
             |data| format!("{} × {} × {}", data.width, data.height, data.slice_count),

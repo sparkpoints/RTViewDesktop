@@ -1,7 +1,7 @@
 # GUI 优化 · 实施进度
 
 > 计划：[`GUI_OPTIMIZATION_PLAN.md`](./GUI_OPTIMIZATION_PLAN.md)（P1 → P3 → P2 → P4）
-> 分支：`feat/sfrt`
+> 分支：`GUIOpti`（基于 `v1.1`）
 > 本文档记录各阶段「已做 / 未做 / 当前错误 / 接手指引」，随进度更新。
 > 最后更新：2026-12-16
 
@@ -12,13 +12,13 @@
 | P1 右侧动态模块面板 | ✅ 完成（代码 + 测试全绿） | 见下「P1 已做项」 |
 | P2 左侧数据树增强 | ✅ 完成（代码 + 测试全绿） | 树模型缓存（引用代计数）、键盘导航、对象详情面板、引用链连带；见下「P2 已做项」 |
 | P3 主窗口/面板设置优化 | ✅ 完成（代码 + 测试全绿） | 折叠条、宽度记忆（持久化）、快捷键、WorkspaceState 统一落盘；见下「P3 已做项」 |
-| P4 数据管理增强 | ✅ 完成（P4-1/P4-2 代码 + 测试全绿） | 导入队列与进度、加载结果过期校验；多患者列表按 PLAN 独立排期；见下「P4 已做项」 |
+| P4 数据管理增强 | ✅ 完成（P4-1/P4-2/P4-3 代码 + 测试全绿） | 导入队列与进度、加载结果过期校验、多患者列表；见下「P4 已做项」 |
 
 ## 当前状态（2026-12-16）
 
 - **编译：通过**，无新增警告。
   `cargo check -p rtview-desktop --locked` → Finished，零警告（仅 `block v0.1.6` 的 future-incompat 提示，与本项目无关）。
-- **测试：全绿（180 + 5 通过 / 0 失败 / 1 ignored）**（`cargo test -p rtview-desktop --locked`）。
+- **测试：全绿（181 + 5 通过 / 0 失败 / 1 ignored）**（`cargo test -p rtview-desktop --locked`）。
 - **workspace 检查**：`cargo check --workspace --locked` 有**预存在编译错误，全部在 `sfrt-core/`（SFRT 迁移工作流，untracked，非 P1 GUI 改动）**：`contour/mod.rs`、`contour/rings.rs`、`geometry/layers.rs`、`lattice/scp_ac_hcp.rs`、`scart/stv.rs`、`output/rtstruct.rs`（unresolved imports `geometry_to_contours`/`keep_poly`、unstable `more_float_constants`、`usize: Neg` 等）。`rtview-desktop` 不依赖 `sfrt-core`，故 P1 的 `cargo check -p rtview-desktop --locked` 通过。**接手 P1 后续无需处理 sfrt-core；若需 workspace 全绿，属 SFRT 工作流范围。**
 
 ### 已解决的预存在失败（非 P1 引入，随本轮一并修掉以满足 P1 全绿验收）
@@ -95,7 +95,7 @@
 4. **面板内容仅打开时构建**（P3 决策）P2 沿用：`object_detail` 仅在 `tree_detail` 为 `Some` 时构建。
 5. **已加载标记/RT 分区为既有能力**：`display_tree.rs` 的 `（当前已加载）`/`（已加载）` 标记与分区结构在 P2 之前已存在（`loaded_struct`/`contains_loaded_struct`/`loaded_relationship_warnings`），P2 未改动其语义。
 
-## P4 已做项（2026-12-16，代码 + 测试全绿；P4-1/P4-2）
+## P4 已做项（2026-12-16，代码 + 测试全绿；P4-1/P4-2/P4-3）
 
 ### 修改文件
 
@@ -111,6 +111,22 @@
 3. **文件级导入进度后置**：scan 阶段为 WalkDir 全量读取（分母未知），decode 阶段分母已知但需 rust-core 解析器插桩（进度句柄贯穿 `load_session_data` → `load_internal` → `decode_image_volume`），跨模块改动本轮未做；状态栏现为阶段文本 + 队列计数 + 取消按钮 + DVH 批次进度条（唯一已知分母的任务）。
 4. **队列语义**：仅 `loading`（Load lane 忙碌）时入队；demo/RT 切换不入队（保持立即替换）；取消时清空整个队列（与 `cancel_all` 语义一致）。
 
+### P4-3 已做项（2026-12-16，代码 + 测试全绿）
+
+#### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `rust-ui/src/app.rs` | ① **患者模型**：`PatientEntry`（name/session/snapshot/objects/dose_disabled）+ `Desktop.patients: Vec<PatientEntry>` / `current: Option<usize>`；`session`/`data`/`rois` 仍是当前患者的派生状态，未升为 Vec。② **加载路径提取**：旧 `Event::Loaded` Ok 分支提取为 `apply_loaded(study, request_viewers, cx)`；Ok 分支精简为 `sync_patient_entry` → `apply_loaded` → 出队继续；`same_session_store()` 判定同 store（镜像原内联 same_store 逻辑）。③ **列表 UI**：`patient_list()`（DisplaySet 侧栏顶部，`patients` 非空时显示），行 `patient-row-{i}` / `patient-switch-{i}`（点击切换）/ `patient-close-{i}`（× 关闭），当前患者高亮。④ **close_patient 多患者语义**：非 loading 且多患者时关闭当前并切换相邻项（`index.min(len-1)`）；单患者/加载中保持原全清。⑤ **新方法** `sync_patient_entry` / `switch_patient` / `close_patient_at`。 |
+| `rust-ui/src/app_tests.rs` | 新增 `patient_list_switch_and_close_routes_sessions`：异 store 追加条目、同 store 就地更新、点击列表项切换、关闭非当前项仅移除条目、关闭末项走全清。 |
+
+#### P4-3 关键决策记录（接手勿回退）
+
+1. **患者条目保存 `Arc` 句柄克隆**（session/snapshot/objects）：切换患者即从条目重建视图，不重新解析；ROI 显示状态**不做到 per-patient 保留**（与现有跨研究重置一致，`previous` 仅同 store 同结构时生效）。
+2. **`sync_patient_entry` 判定同 store**：`same_session_store` 命中当前条目就地更新（重复导入/RT 切换不增加列表长度），否则追加并置为当前。新增患者状态必须经 `sync_patient_entry`/`apply_loaded`，不得直接改 `session`/`data`（见全局关键决策 13）。
+3. **`close_patient` 保持单患者全清**：`close_patient_retires_study_and_rejects_every_stale_lane` 依赖此行为；多患者分支仅在 `!loading && patients.len() > 1` 时生效。
+4. **`close_patient_at` 下标语义**：关闭非当前患者仅调整 `current`（`current > index` 时减 1）；关闭当前患者切到 `index.min(len-1)`；列表空时转 `close_patient` 全清；当前患者加载中拒绝关闭。
+
 ## 关键决策（接手前必读）
 
 1. **包名是 `rtview-desktop`**（目录 `rust-ui/`）。AGENTS.md 写的 `cargo test -p rust-ui` 是错的，所有命令用 `-p rtview-desktop --locked`。
@@ -125,6 +141,7 @@
 10. **面板宽度禁用 resizable 组**：`adjust_to_container_size` 在面板 size 被闩锁后会按比例缩放全组，污染固定宽度（详见「P3 关键决策记录」）。面板宽度目前仅持久化不可拖拽；后续如需拖拽，用专用 drag handle 实现。
 11. **树导航键绑定必须用 `Some("rtview-tree")` 上下文**：全局绑定会在输入框聚焦时误触发（方向键/退格也是文本编辑键）；树容器需 `.track_focus(&tree_handle)`，行点击需显式 `window.focus(&tree_handle)`，否则 dispatch path 不含树上下文。
 12. **长任务结果落地必须校验数据版本**（P4-2）：Slice/Wash/Curve 结果携带 `content_revision`，`receive()` 入口与当前数据不一致即静默丢弃；新增长任务时结果须携带版本并走同一校验，不得只依赖票据 generation。
+13. **多患者状态一致性**（P4-3）：患者条目的增改必须经 `sync_patient_entry`、视图应用必须经 `apply_loaded`；任何直接改 `session`/`data`/`rois` 的代码都会使列表与当前视图失配。切换患者复用 `apply_loaded`（同 store 同结构保留 ROI 显示状态），不得绕过它自行重置。
 
 ## 接手指引
 
@@ -132,11 +149,11 @@
 cd <repo-root>
 cargo check -p rtview-desktop --locked                     # 当前通过
 cargo test -p rtview-desktop --locked 2>&1 | grep -E "test result|FAILED"
-# 预期：180 passed; 0 failed; 1 ignored（另 main 二进制 5 passed）
+# 预期：181 passed; 0 failed; 1 ignored（另 main 二进制 5 passed）
 ```
 
-**下一步（P1–P3、P4-1/P4-2 已完成）**：
-1. **P4-3 多患者列表**（PLAN 标注较大改动，独立排期）：左侧顶部患者/研究列表，数据模型从单 `session` 升为 `Vec`。
-2. （可选）**文件级导入进度**：需 rust-core 解析器插桩（见「P4 关键决策记录」第 3 条）。
+**下一步（P1–P4 全部完成）**：
+1. （可选）**文件级导入进度**：需 rust-core 解析器插桩（见「P4 关键决策记录」第 3 条）。
+2. （可选）**患者列表增强**：拖拽排序、per-patient ROI 显示状态保留（当前切换患者时 ROI 显示状态重置，与跨研究语义一致）。
 
 每阶段结束跑 `cargo test -p rtview-desktop --locked` 定向/全量，最后跑 workspace 检查。

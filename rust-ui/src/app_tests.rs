@@ -400,6 +400,53 @@ fn import_queue_and_stale_data_versions_are_handled(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// P4-3：患者列表——异 store 导入追加条目、同 store 就地更新、
+/// 点击列表项切换当前患者、关闭最后一个患者走全清流程。
+#[gpui_kit::test]
+fn patient_list_switch_and_close_routes_sessions(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup(cx);
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            // 异 store → 追加新患者条目并置为当前。
+            let ticket = view.requests.start(0);
+            let study = loaded(StudySession::demo(), &AtomicBool::new(false)).unwrap();
+            view.receive(Event::Loaded(ticket, Ok(study)), cx);
+            assert_eq!(view.patients.len(), 2);
+            assert_eq!(view.current, Some(1));
+            // 同 store 重复导入 → 就地更新，列表长度不变。
+            let session = view.session.clone().unwrap();
+            let study = super::selected_study(
+                &session,
+                &rtview_core::RtSelection::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let ticket = view.requests.start(0);
+            view.receive(Event::Loaded(ticket, Ok(study)), cx);
+            assert_eq!(view.patients.len(), 2);
+            assert_eq!(view.current, Some(1));
+        });
+        window.render_frame(cx);
+        // 点击第一个患者的列表项切换当前患者。
+        window.click("patient-switch-0", cx);
+        window.render_frame(cx);
+        assert_eq!(desktop.read(cx).current, Some(0));
+        assert_eq!(desktop.read(cx).patients.len(), 2);
+        // 关闭非当前患者：仅移除条目，当前不受影响。
+        window.click("patient-close-1", cx);
+        window.render_frame(cx);
+        assert_eq!(desktop.read(cx).current, Some(0));
+        assert_eq!(desktop.read(cx).patients.len(), 1);
+        // 关闭最后一个患者：走全清流程。
+        window.click("patient-close-0", cx);
+        window.render_frame(cx);
+        assert!(desktop.read(cx).patients.is_empty());
+        assert!(desktop.read(cx).session.is_none() && desktop.read(cx).data.is_none());
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn native_menu_commands_route_to_main_desktop_from_stats_window(cx: &mut TestAppContext) {
     let (handle, desktop) = setup(cx);
