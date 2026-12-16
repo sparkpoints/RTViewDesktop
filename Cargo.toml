@@ -1,5 +1,5 @@
 [workspace]
-members = ["rust-core", "rust-ui"]
+members = ["rust-core", "rust-ui", "sfrt-core"]
 default-members = ["rust-core", "rust-ui"]
 resolver = "2"
 

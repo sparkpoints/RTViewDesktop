@@ -1,0 +1,301 @@
+//! SFRT（立体分次放疗）轮廓生成核心：纯计算，无 GUI 依赖。
+//!
+//! 第一批（确定性子集）：Lattice（SCP/AC/HCP）、SCART（STV）、Tomo-Disk、
+//! 球→每层轮廓栅格化、rings & body、RTSTRUCT 写回。CVT3D/NACVT/SFRTO(Auto) 留待第二批。
+//!
+//! 全部算法直接工作在患者坐标系（LPS），内部单位一律 mm。
+pub mod contour;
+pub mod geometry;
+pub mod lattice;
+pub mod output;
+pub mod scart;
+pub mod tomo;
+
+pub use contour::{RingsConfig, rings_and_body, rasterize_spheres};
+pub use geometry::layers::RoiLayers;
+pub use lattice::{LatticePattern, generate_points};
+pub use output::rtstruct::write_rtstruct;
+pub use scart::{ScartMode, generate as scart_generate};
+pub use tomo::{TomoDiskParams, generate_slabs};
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 协作式取消（与 rtview-core 同语义；其 check_cancel 为 pub(crate) 不可外部复用）。
+pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<(), rtview_core::CoreError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(rtview_core::CoreError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// 算法族与参数（第一批仅确定性子集）。
+#[derive(Clone, Debug)]
+pub enum SfRtAlgorithm {
+    Lattice {
+        pattern: LatticePattern,
+        radius: f64,
+        spacing: f64,
+        offset: [f64; 3],
+        rotation_deg: [f64; 3],
+        clip: bool,
+    },
+    Scart {
+        mode: ScartMode,
+        shell: bool,
+    },
+    TomoDisk {
+        radius: f64,
+        spacing_z: f64,
+        thickness: f64,
+        margin: f64,
+        target_ratio: Option<f64>,
+    },
+}
+
+/// 输入 ROI：名称 + 每轮廓的 f64 LPS 点集（由 `DicomRoi` 转换而来）。
+#[derive(Clone, Debug)]
+pub struct RoiInput {
+    pub name: String,
+    pub contours: Vec<Vec<[f64; 3]>>,
+}
+
+impl RoiInput {
+    /// 由 `rtview-core` 的 `DicomRoi` 构造输入；f32→f64。
+    pub fn from_dicom(roi: &rtview_core::DicomRoi) -> Self {
+        let contours = roi
+            .contours
+            .iter()
+            .map(|c| {
+                c.points
+                    .chunks_exact(3)
+                    .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                    .collect()
+            })
+            .collect();
+        Self {
+            name: roi.name.clone(),
+            contours,
+        }
+    }
+}
+
+/// 单个峰区球（mm）。
+#[derive(Clone, Copy, Debug)]
+pub struct Sphere {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub r: f64,
+}
+
+/// 单层闭合轮廓（mm，2D，z 已重打到目标层）。
+#[derive(Clone, Debug)]
+pub struct Contour {
+    pub z: f64,
+    pub points: Vec<[f64; 2]>,
+}
+
+/// 一组同心环轮廓（用于 rings 后处理）。
+#[derive(Clone, Debug)]
+pub struct RingSet {
+    pub name_suffix: String,
+    pub contours: Vec<Contour>,
+}
+
+/// 结果统计量。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SfRtStats {
+    pub sphere_count: usize,
+    pub volume_ratio: f64,
+    pub mean_r: f64,
+    pub mean_d: f64,
+    pub min_d: f64,
+    pub elapsed_ms: u128,
+}
+
+/// 算法输出。
+#[derive(Clone, Debug, Default)]
+pub struct SfRtResult {
+    pub spheres: Vec<Sphere>,
+    pub main: Vec<Contour>,
+    pub body: Vec<Contour>,
+    pub rings: Vec<RingSet>,
+    pub stats: SfRtStats,
+}
+
+impl SfRtResult {
+    /// 转为 `DicomRoi` 列表（峰区 + body + rings）；z 取 CT 层位，每 contour ≥4 点。
+    pub fn to_dicom_rois(&self, base_name: &str, next_number: i32) -> Vec<rtview_core::DicomRoi> {
+        let mut out = Vec::new();
+        let mut number = next_number;
+        let push = |out: &mut Vec<rtview_core::DicomRoi>,
+                        number: &mut i32,
+                        name: String,
+                        contours: &[Contour]| {
+            let roi_contours = contours
+                .iter()
+                .filter(|c| !c.points.is_empty())
+                .map(|c| {
+                    let pts: Vec<f32> = c
+                        .points
+                        .iter()
+                        .flat_map(|p| [p[0] as f32, p[1] as f32, c.z as f32])
+                        .collect();
+                    rtview_core::RoiContour { points: pts }
+                })
+                .collect();
+            out.push(rtview_core::DicomRoi {
+                name,
+                number: *number,
+                contours: roi_contours,
+                color: [0, 0, 0],
+            });
+            *number += 1;
+        };
+
+        if !self.main.is_empty() {
+            let (r, d) = (self.stats.mean_r, self.stats.mean_d);
+            let name = if r > 0.0 {
+                format!("{}_sfrt_{r:.1}_{d:.1}", base_name)
+            } else {
+                format!("{base_name}_sfrt")
+            };
+            push(&mut out, &mut number, name, &self.main);
+        }
+        if !self.body.is_empty() {
+            push(&mut out, &mut number, format!("{base_name}_body"), &self.body);
+        }
+        for ring in &self.rings {
+            push(
+                &mut out,
+                &mut number,
+                format!("{base_name}_{}", ring.name_suffix),
+                &ring.contours,
+            );
+        }
+        out
+    }
+}
+
+/// 统一入口：按算法生成 SFRT 轮廓。
+pub fn run(req: &SfRtRequest, cancel: &AtomicBool) -> Result<SfRtResult, rtview_core::CoreError> {
+    let start = std::time::Instant::now();
+    let layers = RoiLayers::from_contours(&req.roi.contours);
+    let mut result = match &req.algorithm {
+        SfRtAlgorithm::Lattice {
+            pattern,
+            radius,
+            spacing,
+            offset,
+            rotation_deg,
+            clip,
+        } => {
+            let eroded = layers.erode(5.0);
+            let spheres = lattice::generate_points(
+                &eroded,
+                *pattern,
+                *spacing,
+                *offset,
+                *rotation_deg,
+                cancel,
+            )?;
+            let mut res = SfRtResult::default();
+            res.spheres = spheres.clone();
+            res.main = contour::rasterize_spheres(&spheres, &layers, *clip, &req.ct_z, 0.5, cancel)?;
+            if req.body || req.rings.is_some() {
+                let (body, rings) =
+                    contour::rings_and_body(&spheres, &layers, req.rings.as_ref(), req.body, cancel)?;
+                res.body = body;
+                res.rings = rings;
+            }
+            fill_stats(&mut res, &layers, *radius, *spacing);
+            res
+        }
+        SfRtAlgorithm::Scart { mode, shell } => {
+            let (stv, shell_c, _warn) = scart::generate(&layers, *mode, *shell, cancel)?;
+            let mut res = SfRtResult::default();
+            res.main = stv;
+            res.body = shell_c.unwrap_or_default();
+            res
+        }
+        SfRtAlgorithm::TomoDisk {
+            radius,
+            spacing_z,
+            thickness,
+            margin,
+            target_ratio,
+        } => {
+            let params = tomo::TomoDiskParams {
+                radius: *radius,
+                spacing_z: *spacing_z,
+                thickness: *thickness,
+                margin: *margin,
+                target_ratio: *target_ratio,
+            };
+            let main = tomo::generate_slabs(&layers, &params, &req.ct_z, cancel)?;
+            let mut res = SfRtResult::default();
+            res.main = main;
+            res
+        }
+    };
+    result.stats.elapsed_ms = start.elapsed().as_millis();
+    Ok(result)
+}
+
+/// 运行请求。
+#[derive(Clone, Debug)]
+pub struct SfRtRequest {
+    pub roi: RoiInput,
+    pub algorithm: SfRtAlgorithm,
+    pub rings: Option<RingsConfig>,
+    pub body: bool,
+    pub ct_z: Vec<f64>,
+}
+
+fn fill_stats(res: &mut SfRtResult, layers: &RoiLayers, r: f64, d: f64) {
+    let n = res.spheres.len();
+    res.stats.sphere_count = n;
+    res.stats.mean_r = r;
+    res.stats.mean_d = d;
+    res.stats.min_d = d;
+    if n > 1 {
+        res.stats.min_d = min_pair_dist(&res.spheres);
+        res.stats.mean_d = mean_pair_dist(&res.spheres);
+    }
+    let sphere_vol: f64 = res.spheres.iter().map(|s| (4.0 / 3.0) * std::f64::consts::PI * s.r.powi(3)).sum();
+    let vol = layers.volume();
+    res.stats.volume_ratio = if vol > 0.0 { sphere_vol / vol } else { 0.0 };
+}
+
+fn dist(a: &Sphere, b: &Sphere) -> f64 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    let dz = a.z - b.z;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn min_pair_dist(spheres: &[Sphere]) -> f64 {
+    let mut m = f64::INFINITY;
+    for i in 0..spheres.len() {
+        for j in (i + 1)..spheres.len() {
+            m = m.min(dist(&spheres[i], &spheres[j]));
+        }
+    }
+    m
+}
+
+fn mean_pair_dist(spheres: &[Sphere]) -> f64 {
+    if spheres.len() < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    let mut count = 0u64;
+    for i in 0..spheres.len() {
+        for j in (i + 1)..spheres.len() {
+            sum += dist(&spheres[i], &spheres[j]);
+            count += 1;
+        }
+    }
+    sum / count as f64
+}

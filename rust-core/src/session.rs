@@ -1,13 +1,13 @@
-use crate::dicom_parser::{LoadCounts, PlanMetadata, RtReuse, select_rt_objects};
+use crate::dicom_parser::{select_rt_objects, LoadCounts, PlanMetadata, RtReuse};
 use crate::revision::file_revision;
 use crate::{
-    CoreError, DicomData, DicomParser, DicomRoi, RoiContour, RtObjectInfo, RtSelection,
-    check_cancel,
+    check_cancel, CoreError, DicomData, DicomParser, DicomRoi, RoiContour, RtObjectInfo,
+    RtSelection,
 };
 use ndarray::Array3;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{atomic::AtomicBool, Arc, Mutex},
 };
 
 const CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -340,6 +340,42 @@ impl StudySession {
         Ok(self.snapshot())
     }
 
+    /// 提交运行时生成的 ROI（如 SFRT 结果）：克隆当前数据、续编号、新内容 revision、入缓存并替换。
+    pub fn add_rois(&mut self, rois: Vec<DicomRoi>) -> Result<Arc<DicomData>, CoreError> {
+        let max_number = self
+            .data
+            .rois
+            .iter()
+            .map(|r| r.number)
+            .fold(0_i32, i32::max);
+        let mut new_rois: Vec<DicomRoi> = (*self.data.rois).clone();
+        let mut next = max_number + 1;
+        for roi in rois {
+            new_rois.push(DicomRoi {
+                name: roi.name,
+                number: next,
+                contours: roi.contours,
+                color: roi.color,
+            });
+            next += 1;
+        }
+        let mut data = (*self.data).clone();
+        data.rois = Arc::new(new_rois);
+        let suffix = self.snapshot_revision;
+        data.content_revision = format!("runtime:sfrt:{}:{}", self.data.content_revision, suffix);
+        let mut registry = self
+            .store
+            .registry
+            .lock()
+            .map_err(|_| CoreError::Load("研究 Store 缓存锁不可用。".into()))?;
+        registry.stats.misses += 1;
+        let result = Arc::new(data);
+        registry.insert(result.clone());
+        self.snapshot_revision = suffix + 1;
+        self.data = result.clone();
+        Ok(result)
+    }
+
     /// 确定性无患者数据研究：HU=100*z+10*y+x，矩形 ROI，Gy=x+2*y+3*z。
     /// origin/spacing 为单位坐标，尺寸为 8×7×6，支持所有方向回归和 UI --demo。
     pub fn demo() -> Self {
@@ -392,9 +428,11 @@ impl StudySession {
             total_dose: 34.0,
             pixel_spacing: (1.0, 1.0, 1.0),
             origin: (0.0, 0.0, 0.0),
-            frame_of_reference_uid: String::new(),
-            series_instance_uid: String::new(),
+            frame_of_reference_uid: "demo.frame".into(),
+            series_instance_uid: "demo.series".into(),
+            study_instance_uid: "demo.study".into(),
             sop_instance_uids: std::collections::HashSet::new(),
+            sop_instance_uids_ordered: (0..slices).map(|i| format!("demo.sop.{i}")).collect(),
             ct_source_files: Vec::new(),
             dose_origin: (0.0, 0.0, 0.0),
             dose_spacing: (1.0, 1.0, 1.0),

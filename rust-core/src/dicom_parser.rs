@@ -111,18 +111,20 @@ pub struct DicomData {
     pub origin: (f64, f64, f64),        // CT ImagePositionPatient
     pub frame_of_reference_uid: String, // CT FrameOfReferenceUID
     pub series_instance_uid: String,    // CT SeriesInstanceUID
+    pub study_instance_uid: String,     // CT StudyInstanceUID（RTSTRUCT 写回引用）
     pub sop_instance_uids: std::collections::HashSet<String>, // CT slice SOPInstanceUIDs
-    pub dose_origin: (f64, f64, f64),   // RTDOSE ImagePositionPatient
-    pub dose_spacing: (f64, f64, f64),  // RTDOSE PixelSpacing / FrameOffset
-    pub row_dir: (f64, f64, f64),       // ImageOrientationPatient row direction
-    pub col_dir: (f64, f64, f64),       // ImageOrientationPatient column direction
-    pub dose_row_dir: (f64, f64, f64),  // RTDOSE ImageOrientationPatient row direction
-    pub dose_col_dir: (f64, f64, f64),  // RTDOSE ImageOrientationPatient column direction
-    pub fractions: i32,                 // NumberOfFractionsPlanned
-    pub machine_id: String,             // TreatmentMachineName
-    pub struct_uid: String,             // 当前使用的 RTSTRUCT SOPInstanceUID
-    pub plan_uid: String,               // 当前使用的 RTPLAN SOPInstanceUID
-    pub dose_uid: String,               // 当前使用的 RTDOSE SOPInstanceUID（无则为空）
+    pub sop_instance_uids_ordered: Vec<String>, // CT slice SOPInstanceUID（z 升序，写回 z→SOP 映射）
+    pub dose_origin: (f64, f64, f64),           // RTDOSE ImagePositionPatient
+    pub dose_spacing: (f64, f64, f64),          // RTDOSE PixelSpacing / FrameOffset
+    pub row_dir: (f64, f64, f64),               // ImageOrientationPatient row direction
+    pub col_dir: (f64, f64, f64),               // ImageOrientationPatient column direction
+    pub dose_row_dir: (f64, f64, f64),          // RTDOSE ImageOrientationPatient row direction
+    pub dose_col_dir: (f64, f64, f64),          // RTDOSE ImageOrientationPatient column direction
+    pub fractions: i32,                         // NumberOfFractionsPlanned
+    pub machine_id: String,                     // TreatmentMachineName
+    pub struct_uid: String,                     // 当前使用的 RTSTRUCT SOPInstanceUID
+    pub plan_uid: String,                       // 当前使用的 RTPLAN SOPInstanceUID
+    pub dose_uid: String,                       // 当前使用的 RTDOSE SOPInstanceUID（无则为空）
     pub(crate) ct_source_files: Vec<(PathBuf, String)>,
     pub(crate) plan_metadata: Arc<PlanMetadata>,
     pub rt_content_revisions: [Option<String>; 3],
@@ -191,6 +193,7 @@ pub(crate) fn image_slice_metadata(
                 "MR"
             },
             series_uid: elem_str(obj, tags::SERIES_INSTANCE_UID),
+            study_instance_uid: elem_str(obj, tags::STUDY_INSTANCE_UID),
             frame_of_reference_uid: elem_str(obj, tags::FRAME_OF_REFERENCE_UID),
             sop_instance_uid: elem_str(obj, tags::SOP_INSTANCE_UID),
             z_pos: pos.get(2).cloned().unwrap_or(0.0),
@@ -343,6 +346,7 @@ pub(crate) struct ImageSliceMetadata {
     pub(crate) path: PathBuf,
     pub(crate) modality: &'static str,
     pub(crate) series_uid: String,
+    pub(crate) study_instance_uid: String,
     pub(crate) frame_of_reference_uid: String,
     pub(crate) sop_instance_uid: String,
     pub(crate) z_pos: f64,
@@ -1985,6 +1989,21 @@ impl DicomParser {
         timing.lap("rtdose");
         timing.total();
         check_cancel(cancel)?;
+        // 排序后构建 RTSTRUCT 写回所需的 study UID 与 z 升序 SOP 列表。
+        let (study_instance_uid, sop_instance_uids_ordered) = if let Some((previous, _)) = cached {
+            (
+                previous.study_instance_uid.clone(),
+                previous.sop_instance_uids_ordered.clone(),
+            )
+        } else {
+            (
+                slices_meta[0].study_instance_uid.clone(),
+                slices_meta
+                    .iter()
+                    .map(|slice| slice.sop_instance_uid.clone())
+                    .collect(),
+            )
+        };
         Ok((
             DicomData {
                 patient_name,
@@ -2002,7 +2021,9 @@ impl DicomParser {
                 origin,
                 frame_of_reference_uid: image_frame_uid,
                 series_instance_uid: image_series_uid,
+                study_instance_uid,
                 sop_instance_uids: image_sop_uids,
+                sop_instance_uids_ordered,
                 dose_origin,
                 dose_spacing,
                 row_dir,

@@ -1,0 +1,9 @@
+[package]
+name = "sfrt-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rtview-core = { path = "../rust-core" }
+dicom = "0.9.1"
+rayon = "1.10"
