@@ -96,10 +96,6 @@ impl PartialEq<&str> for Message {
 }
 
 const TEXT: &[(&str, &str, &str)] = &[
-    ("患者数据管理", "患者数据管理", "Patient Data"),
-    ("当前 CT 与目录中的 RT 数据；层级按声明的引用组织。", "当前 CT 与目录中的 RT 数据；层级按声明的引用组织。", "Current CT and indexed RT files, organized by declared references."),
-    ("来源目录", "来源目录", "Source folder"),
-    ("合成演示（无来源文件）", "合成演示（无来源文件）", "Synthetic demo (no source files)"),
     ("文件", "文件", "File"),
     ("加载此对象", "加载此对象", "Load object"),
     (
@@ -282,6 +278,16 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("绝对 Gy", "绝对 Gy", "Absolute Gy"),
     ("色洗不透明度", "色洗不透明度", "Color Wash opacity"),
     ("显示全部", "显示全部", "Show all"),
+    ("全部隐藏", "全部隐藏", "Hide all"),
+    ("复制", "复制", "Duplicate"),
+    ("删除", "删除", "Delete"),
+    ("复制为新 ROI", "复制为新 ROI", "Duplicate as new ROI"),
+    (
+        "从结构中删除所选 ROI",
+        "从结构中删除所选 ROI",
+        "Delete selected ROI from structure",
+    ),
+    ("总剂量", "总剂量", "Total dose"),
     ("无匹配 ROI", "无匹配 ROI", "No matching ROIs"),
     ("导入 DICOM", "导入 DICOM", "Import DICOM"),
     ("合成演示", "合成演示", "Synthetic demo"),
@@ -305,11 +311,19 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("剂量网格", "剂量网格", "Dose grid"),
     ("体素间距", "体素间距", "Voxel spacing"),
     ("分次数", "分次数", "Fractions"),
-    ("暂无 Beam 信息", "暂无 Beam 信息", "No Beam information available"),
+    (
+        "暂无 Beam 信息",
+        "暂无 Beam 信息",
+        "No Beam information available",
+    ),
     ("标称能量", "标称能量", "Nominal energy"),
     ("起始机架角", "起始机架角", "Initial gantry angle"),
     ("控制点数", "控制点数", "Control points"),
-    ("修改数值后按 Enter 提交", "修改数值后按 Enter 提交", "Press Enter to apply edited values"),
+    (
+        "修改数值后按 Enter 提交",
+        "修改数值后按 Enter 提交",
+        "Press Enter to apply edited values",
+    ),
     ("取消任务", "取消任务", "Cancel tasks"),
     ("关闭", "关闭", "Close"),
     ("暂无影像数据", "暂无影像数据", "No image data"),
@@ -335,7 +349,11 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("全部 ROI", "全部 ROI", "All ROIs"),
     ("当前 ROI", "当前 ROI", "Current ROI"),
     ("全部已加载 ROI", "全部已加载 ROI", "All loaded ROIs"),
-    ("当前搜索匹配 ROI", "当前搜索匹配 ROI", "ROIs matching the current search"),
+    (
+        "当前搜索匹配 ROI",
+        "当前搜索匹配 ROI",
+        "ROIs matching the current search",
+    ),
     (
         "组框仅影响当前搜索匹配 ROI",
         "组框仅影响当前搜索匹配 ROI",
@@ -429,7 +447,11 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("计算所选", "计算所选", "Compute selected"),
     ("显示", "显示", "Show"),
     ("选中优先排列", "选中优先排列", "Show selected ROIs first"),
-    ("按 ROI 名称升序/降序排列", "按 ROI 名称升序/降序排列", "Sort ROI names ascending / descending"),
+    (
+        "按 ROI 名称升序/降序排列",
+        "按 ROI 名称升序/降序排列",
+        "Sort ROI names ascending / descending",
+    ),
     ("导出可见曲线", "导出可见曲线", "Export visible curves"),
     ("显示本批结果", "显示本批结果", "Show batch results"),
     ("未计算", "未计算", "Not computed"),
@@ -444,8 +466,16 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("曲线", "曲线", "Curves"),
     ("剂量统计", "剂量统计", "Dose statistics"),
     ("曲线+统计", "曲线+统计", "Curves + statistics"),
-    ("曲线 · 放大/恢复", "曲线 · 放大/恢复", "Curves · maximize/restore"),
-    ("统计 · 放大/恢复", "统计 · 放大/恢复", "Statistics · maximize/restore"),
+    (
+        "曲线 · 放大/恢复",
+        "曲线 · 放大/恢复",
+        "Curves · maximize/restore",
+    ),
+    (
+        "统计 · 放大/恢复",
+        "统计 · 放大/恢复",
+        "Statistics · maximize/restore",
+    ),
     (
         "分析区 · 双击最大化/恢复",
         "分析区 · 双击最大化/恢复",
@@ -823,9 +853,7 @@ const FORMATS: &[(&str, &str, &str)] = &[
         "{} · displayed {} → target {} · {}",
     ),
     ("solo", "仅显示 {}", "Solo {}"),
-    ("ct_series", "CT 序列：{}", "CT series: {}"),
-    ("frame_uid", "参考坐标系：{}", "Frame of Reference: {}"),
-    ("export_io", "{} {}：{}", "{} {}: {}"),
+    ("export_io", "{} {}：{}", "{} {}:{}"),
     (
         "export_invalid",
         "导出目标不是普通文件或目标路径无效：{}",
@@ -882,21 +910,13 @@ const FORMATS: &[(&str, &str, &str)] = &[
         "{} · dose {} · volume {}",
     ),
     ("plan", "计划：{}", "Plan: {}"),
-    (
-        "dose_summary",
-        "RTDOSE：{}\n网格最大剂量：{} Gy",
-        "RTDOSE: {}\nGrid maximum: {} Gy",
-    ),
+    ("dose_summary", "网格最大剂量：{} Gy", "Grid maximum: {} Gy"),
     (
         "selected_roi",
-        "已选 ROI：{}\n编号：{}\n结构：{}",
-        "Selected ROI: {}\nNumber: {}\nStructure: {}",
+        "已选 ROI：{}\n编号：{}",
+        "Selected ROI: {}\nNumber: {}",
     ),
-    (
-        "roi_details",
-        "{}\n编号：{}\n结构：{}",
-        "{}\nNumber: {}\nStructure: {}",
-    ),
+    ("roi_details", "{}\n编号：{}", "{}\nNumber: {}"),
     ("contours", "轮廓数：{}", "Contours: {}"),
     (
         "roi_style",
@@ -915,8 +935,8 @@ const FORMATS: &[(&str, &str, &str)] = &[
     ),
     (
         "focus",
-        "患者坐标 mm：{}, {}, {}\n体素：{}\n焦点 revision：{}\nFrame：{}",
-        "Patient mm: {}, {}, {}\nVoxel: {}\nFocus revision: {}\nFrame: {}",
+        "患者坐标 mm：{}, {}, {}\n体素：{}\n焦点 revision：{}",
+        "Patient mm: {}, {}, {}\nVoxel: {}\nFocus revision: {}",
     ),
     (
         "spatial_error",
@@ -928,7 +948,6 @@ const FORMATS: &[(&str, &str, &str)] = &[
         "计划：{}\n网格最大值：{} Gy · {} 次分割\n设备：{}",
         "Plan: {}\nGrid max: {} Gy · {} fractions\nMachine: {}",
     ),
-    ("series", "影像序列：{}", "Image series: {}"),
     ("grid", "影像网格：{} × {} × {}", "Image grid: {} × {} × {}"),
     (
         "references",
@@ -948,6 +967,7 @@ const FORMATS: &[(&str, &str, &str)] = &[
     ("task_failed", "{}失败：{}", "{} failed: {}"),
     ("recovery_failed", "恢复失败：{}", "Recovery failed: {}"),
     ("load_failed", "加载失败：{}", "Load failed: {}"),
+    ("roi_edit_failed", "ROI 编辑失败：{}", "ROI edit failed: {}"),
     (
         "slice_loaded",
         "{} · 切片 {} · {} ms",

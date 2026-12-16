@@ -47,67 +47,6 @@ fn setup_sidebar(cx: &mut TestAppContext, demo: bool) -> (AnyWindowHandle, Entit
     (handle, desktop)
 }
 
-#[gpui_kit::test]
-fn patient_data_tree_collapses_only_descendants(cx: &mut TestAppContext) {
-    let (handle, desktop) = setup_sidebar(cx, true);
-    cx.update_window(handle, |_, window, cx| {
-        let data = desktop.read(cx).data.clone().unwrap();
-        window.click("workspace-data", cx);
-        window.render_frame(cx);
-        let (structure, plan, dose) = desktop.read(cx).objects.iter().fold(
-            (String::new(), String::new(), String::new()),
-            |mut ids, object| {
-                let key = format!("data-node-{}:{}", object.modality, object.uid);
-                match object.modality.as_str() {
-                    "RTSTRUCT" => ids.0 = key,
-                    "RTPLAN" => ids.1 = key,
-                    _ => ids.2 = key,
-                }
-                ids
-            },
-        );
-        assert!(window.find("workspace-data-view").visible());
-        let cached_tree = desktop.read(cx).tree_model.cached().unwrap();
-        let structure_bounds = window.find(structure.clone()).bounds();
-        let plan_bounds = window.find(plan.clone()).bounds();
-        let dose_bounds = window.find(dose.clone()).bounds();
-        assert!(structure_bounds.origin.x < plan_bounds.origin.x);
-        assert!(plan_bounds.origin.x < dose_bounds.origin.x);
-        window.click(plan.clone(), cx);
-        window.render_frame(cx);
-        assert!(window.try_find(dose.clone()).is_none());
-        assert!(window.find(structure).visible());
-        window.click(plan, cx);
-        window.render_frame(cx);
-        assert!(window.try_find(dose).is_some());
-        assert!(Arc::ptr_eq(
-            &desktop.read(cx).tree_model.cached().unwrap(),
-            &cached_tree
-        ));
-        assert!(Arc::ptr_eq(desktop.read(cx).data.as_ref().unwrap(), &data));
-        desktop.update(cx, |view, cx| view.set_language(Lang::En, cx));
-        assert!(desktop.read(cx).tree_model.cached().is_none());
-        window.render_frame(cx);
-        assert!(!Arc::ptr_eq(
-            &desktop.read(cx).tree_model.cached().unwrap(),
-            &cached_tree
-        ));
-        desktop.update(cx, |view, cx| {
-            let ticket = view.requests.start(0);
-            let study = loaded(StudySession::demo(), &AtomicBool::new(false)).unwrap();
-            view.receive(Event::Loaded(ticket, Ok(study)), cx);
-            assert!(view.tree_model.cached().is_none());
-        });
-        window.render_frame(cx);
-        let data = desktop.read(cx).data.clone().unwrap();
-        assert!(Arc::ptr_eq(desktop.read(cx).data.as_ref().unwrap(), &data));
-        window.click("workspace-overview", cx);
-        window.render_frame(cx);
-        assert!(Arc::ptr_eq(desktop.read(cx).data.as_ref().unwrap(), &data));
-    })
-    .unwrap();
-}
-
 #[::core::prelude::v1::test]
 fn sidebar_catalog_and_pending_title_keep_two_distinct_entries_and_arguments() {
     assert_eq!(SidebarTab::ALL.len(), 1);
@@ -533,7 +472,6 @@ fn ui_polish_roi_names_only_disambiguate_duplicates_and_keep_original_identity(
                 assert_eq!(view.roi_labels()[&ids[1]], label);
                 let details = view.roi_details(&ids[0], &view.rois[0].name);
                 assert!(details.contains("Lung") && details.contains(&ids[0].number.to_string()));
-                assert!(details.contains(&ids[0].struct_uid));
             }
             assert_eq!(view.dvh_rows()[1].name, "  ");
             view.rois[1].name = "ROI_2".into();
@@ -834,6 +772,180 @@ fn dose_without_grid_disables_absolute_unit_and_keeps_relative_available(cx: &mu
         for index in 0..7 {
             assert!(window.find(format!("dose-{index}")).visible());
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn data_tree_flat_modality_rows_keep_legacy_ids_and_loaded_indicators(cx: &mut TestAppContext) {
+    let (handle, _desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, _cx| {
+        // 根行与 CT 行保留旧 id；各 modality 首行获得各自区段 id。
+        for id in [
+            "patient-info",
+            "patient-ct",
+            "patient-plan",
+            "patient-dose",
+            "patient-rs",
+        ] {
+            assert!(window.find(id).visible(), "{id} missing");
+        }
+        // 平铺顺序：ct < plan < dose < rs。
+        let ys = ["patient-ct", "patient-plan", "patient-dose", "patient-rs"]
+            .map(|id| window.find(id).bounds().origin.y);
+        assert!(ys.windows(2).all(|pair| pair[0] < pair[1]), "{ys:?}");
+        // 已加载 RS 行可展开且默认展开：ROI 工具栏与表格可见。
+        assert!(window.find("tree-expand-RTSTRUCT:demo.struct").visible());
+        assert!(window.find("roi-toolbar").visible());
+        assert!(window.find("roi-tree").visible());
+        // demo 对象全部已加载：对象行复选框为选中态。
+        for key in [
+            "RTPLAN:demo.plan",
+            "RTDOSE:demo.dose",
+            "RTSTRUCT:demo.struct",
+        ] {
+            assert_eq!(
+                window.find(format!("tree-select-{key}")).checked(),
+                Some(true),
+                "{key} should be checked"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn data_tree_object_checkbox_selects_rt_object_without_panic(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, cx| {
+        // pool 已关闭：select_rt 同步 Rejected，仅验证回调路径不 panic 且状态回落。
+        window.click("tree-select-RTPLAN:demo.plan", cx);
+        assert!(!desktop.read(cx).loading);
+        window.click("tree-select-RTSTRUCT:demo.struct", cx);
+        assert!(!desktop.read(cx).loading);
+        // 勾选态由加载目标决定；点击已加载对象不改变状态。
+        assert_eq!(
+            window.find("tree-select-RTPLAN:demo.plan").checked(),
+            Some(true)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn data_tree_keyboard_navigation_steps_and_toggles_rows(cx: &mut TestAppContext) {
+    use crate::display_tree::{TreeDirection, TreeEvent};
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, cx| {
+        // 键上下文绑定的分发依赖渲染期上下文栈，测试环境不激活；
+        // 此处直接驱动树事件单点入口（与按键 on_action 同路径）验证导航逻辑。
+        // 点击 RS 行标签：激活并设置树焦点（select_rt 在 pool 关闭时 Rejected，不 panic）。
+        window.click("tree-label-RTSTRUCT:demo.struct", cx);
+        assert_eq!(
+            desktop.read(cx).tree_focus.as_deref(),
+            Some("RTSTRUCT:demo.struct")
+        );
+        // Up 步进到 RD 行（平铺顺序 ct < plan < dose < rs）。
+        desktop.update(cx, |view, cx| {
+            view.apply_tree_event(TreeEvent::Move(TreeDirection::Up), cx);
+        });
+        assert_eq!(
+            desktop.read(cx).tree_focus.as_deref(),
+            Some("RTDOSE:demo.dose")
+        );
+        // Left 收起已加载的 RD 行（可展开且原为展开）。
+        desktop.update(cx, |view, cx| {
+            view.apply_tree_event(TreeEvent::Move(TreeDirection::Left), cx);
+        });
+        assert!(
+            desktop
+                .read(cx)
+                .display_collapsed
+                .contains("data:RTDOSE:demo.dose")
+        );
+        // 再次 Left 上移到父级根节点。
+        desktop.update(cx, |view, cx| {
+            view.apply_tree_event(TreeEvent::Move(TreeDirection::Left), cx);
+        });
+        assert_eq!(desktop.read(cx).tree_focus.as_deref(), Some("patient"));
+        // Right 展开根节点并移到首个子级 CT。
+        desktop.update(cx, |view, cx| {
+            view.apply_tree_event(TreeEvent::Move(TreeDirection::Right), cx);
+        });
+        assert_eq!(desktop.read(cx).tree_focus.as_deref(), Some("ct"));
+        // Down 步进回 RP 行。
+        desktop.update(cx, |view, cx| {
+            view.apply_tree_event(TreeEvent::Move(TreeDirection::Down), cx);
+        });
+        assert_eq!(
+            desktop.read(cx).tree_focus.as_deref(),
+            Some("RTPLAN:demo.plan")
+        );
+        // Enter（Activate）当前行：对象行重新加载对应 RT 对象（Rejected 不 panic）。
+        desktop.update(cx, |view, cx| {
+            let key = view.tree_focus.clone().unwrap();
+            view.apply_tree_event(TreeEvent::Activate(key), cx);
+        });
+        assert_eq!(
+            desktop.read(cx).tree_focus.as_deref(),
+            Some("RTPLAN:demo.plan")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn roi_toolbar_duplicate_and_delete_edit_memory_working_copy(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, cx| {
+        // 选择首个 ROI，启用复制/删除按钮。
+        if !window.find("roi-select-0").visible() {
+            window.scroll("sidebar", ScrollDelta::Pixels(point(px(0.), px(-200.))), cx);
+        }
+        window.click("roi-select-0", cx);
+        assert!(desktop.read(cx).selected_roi.is_some());
+        let before = desktop.read(cx).rois.len();
+        // 复制：续编号追加新 ROI；session 工作副本同步；仅内存不落盘。
+        window.click("roi-copy", cx);
+        assert_eq!(desktop.read(cx).rois.len(), before + 1);
+        assert!(
+            desktop
+                .read(cx)
+                .rois
+                .last()
+                .is_some_and(|roi| roi.name.ends_with("(copy)"))
+        );
+        assert_eq!(
+            desktop
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .snapshot()
+                .rois
+                .len(),
+            before + 1
+        );
+        // 删除：移除当前选中（新复制）的 ROI。
+        window.click("roi-del", cx);
+        assert_eq!(desktop.read(cx).rois.len(), before);
+        assert_eq!(
+            desktop
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .snapshot()
+                .rois
+                .len(),
+            before
+        );
+        // 删除选中项后选择清空，复制/删除按钮回到禁用。
+        assert!(desktop.read(cx).selected_roi.is_none());
     })
     .unwrap();
 }

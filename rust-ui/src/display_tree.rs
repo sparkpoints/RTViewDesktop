@@ -1,4 +1,4 @@
-use crate::lang::{Lang, strings};
+use crate::lang::{Lang, Strings, strings};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -58,7 +58,7 @@ impl TreeModel {
                 return nodes.clone();
             }
         }
-        let nodes = Arc::new(display_tree_in(objects, data, lang));
+        let nodes = Arc::new(flat_tree_in(objects, data, lang));
         self.build_count.set(self.build_count.get() + 1);
         *self.cached.borrow_mut() = Some((generation, nodes.clone()));
         nodes
@@ -178,6 +178,140 @@ fn push_related(related: &mut Vec<usize>, focused: usize, index: usize) {
     }
 }
 
+/// 单个 RT 对象的展示节点；平铺树与嵌套树共用，键/标签语义一致。
+fn object_display_node(
+    object: &RtObjectInfo,
+    index: usize,
+    data: Option<&DicomData>,
+    labels: &Strings,
+    duplicate: bool,
+) -> DisplayNode {
+    let loaded_struct = object.modality == "RTSTRUCT"
+        && !duplicate
+        && !object.uid.is_empty()
+        && data.is_some_and(|data| data.struct_uid == object.uid);
+    let name = if object.label.trim().is_empty() {
+        object.file_name.as_str()
+    } else {
+        object.label.as_str()
+    };
+    let kind = match object.modality.as_str() {
+        "RTPLAN" => labels.text("RTPLAN 计划"),
+        "RTDOSE" => labels.text("RTDOSE 剂量"),
+        _ => object.modality.as_str(),
+    };
+    let mut label = if name.is_empty() {
+        kind.to_owned()
+    } else {
+        format!("{kind} {name}")
+    };
+    if object.modality == "RTSTRUCT" {
+        label.push_str(if loaded_struct {
+            labels.text("（已加载）")
+        } else {
+            labels.text("（待加载验证）")
+        });
+    }
+    if matches!(object.modality.as_str(), "RTPLAN" | "RTDOSE") {
+        let matches_loaded = !object.uid.is_empty()
+            && data.is_some_and(|data| {
+                let uid = if object.modality == "RTPLAN" {
+                    &data.plan_uid
+                } else {
+                    &data.dose_uid
+                };
+                uid == &object.uid
+            });
+        label.push_str(if matches_loaded && duplicate {
+            labels.text("（已加载 UID，具体对象有歧义）")
+        } else if matches_loaded {
+            labels.text("（当前已加载）")
+        } else {
+            labels.text("（未加载）")
+        });
+    }
+    if duplicate && !object.uid.is_empty() {
+        label.push_str(labels.text("（UID 重复，引用有歧义）"));
+    }
+    let prefix = match object.modality.as_str() {
+        "RTSTRUCT" | "RTPLAN" | "RTDOSE" => object.modality.clone(),
+        _ => format!("object:{}", key_component(&object.modality)),
+    };
+    let mut key = format!("{prefix}:{}", key_component(&object.uid));
+    if duplicate || object.uid.is_empty() {
+        key.push_str(&format!("#object:{index}"));
+    }
+    DisplayNode {
+        key,
+        label,
+        object: Some(index),
+        loaded_struct,
+        children: Vec::new(),
+    }
+}
+
+/// P5 #1：RustStation 式平铺树——患者根节点；CT/RP/RD/RS 同级平铺；
+/// 依赖关系（RP→RS、RD→RP）由 related_object_indices 后台计算用于连带高亮，不嵌套。
+pub(crate) fn flat_tree_in(
+    objects: &[RtObjectInfo],
+    data: Option<&DicomData>,
+    lang: Lang,
+) -> Vec<DisplayNode> {
+    let labels = strings(lang);
+    let mut children = vec![DisplayNode {
+        key: "ct".into(),
+        label: match data {
+            Some(data) => format!("CT {} × {} × {}", data.width, data.height, data.slice_count),
+            None => format!("CT · {}", labels.text("暂无影像数据")),
+        },
+        object: None,
+        loaded_struct: false,
+        children: Vec::new(),
+    }];
+    let mut by_uid: HashMap<(&str, &str), usize> = HashMap::new();
+    for object in objects {
+        *by_uid.entry((&object.modality, &object.uid)).or_default() += 1;
+    }
+    // 同级顺序与侧栏历史一致：CT → RP → RD → RS。
+    for modality in ["RTPLAN", "RTDOSE", "RTSTRUCT"] {
+        for (index, object) in objects.iter().enumerate() {
+            if object.modality != modality {
+                continue;
+            }
+            let duplicate = by_uid[&(object.modality.as_str(), object.uid.as_str())] > 1;
+            children.push(object_display_node(object, index, data, labels, duplicate));
+        }
+    }
+    // 快照仍可提供 ROI：扫描列表中无对应对象的已加载结构容器。
+    if let Some(data) = data {
+        if !data.struct_uid.is_empty()
+            && !objects
+                .iter()
+                .any(|object| object.modality == "RTSTRUCT" && object.uid == data.struct_uid)
+        {
+            children.push(DisplayNode {
+                key: format!("RTSTRUCT:{}", key_component(&data.struct_uid)),
+                label: labels
+                    .text("RTSTRUCT 当前已加载结构（扫描列表中无对应对象）")
+                    .into(),
+                object: None,
+                loaded_struct: true,
+                children: Vec::new(),
+            });
+        }
+    }
+    vec![DisplayNode {
+        key: "patient".into(),
+        label: match data {
+            Some(data) => format!("{} · {}", data.patient_name, data.patient_id),
+            None => labels.text("暂无影像数据").into(),
+        },
+        object: None,
+        loaded_struct: false,
+        children,
+    }]
+}
+
 /// CT 仅组织当前研究的影像与 RT 对象，不代表已验证 STRUCT 的影像引用。
 /// 调用方应传入最后一次成功加载的快照，而不是尚未完成的选择目标。
 #[cfg(test)]
@@ -185,6 +319,7 @@ pub(crate) fn display_tree(objects: &[RtObjectInfo], data: Option<&DicomData>) -
     display_tree_in(objects, data, Lang::Cn)
 }
 
+#[cfg(test)]
 pub(crate) fn display_tree_in(
     objects: &[RtObjectInfo],
     data: Option<&DicomData>,
@@ -214,68 +349,7 @@ pub(crate) fn display_tree_in(
 
     for (index, object) in objects.iter().enumerate() {
         let duplicate = by_uid[&(object.modality.as_str(), object.uid.as_str())].len() > 1;
-        let loaded_struct = object.modality == "RTSTRUCT"
-            && !duplicate
-            && !object.uid.is_empty()
-            && data.is_some_and(|data| data.struct_uid == object.uid);
-        let name = if object.label.trim().is_empty() {
-            object.file_name.as_str()
-        } else {
-            object.label.as_str()
-        };
-        let kind = match object.modality.as_str() {
-            "RTPLAN" => labels.text("RTPLAN 计划"),
-            "RTDOSE" => labels.text("RTDOSE 剂量"),
-            _ => object.modality.as_str(),
-        };
-        let mut label = if name.is_empty() {
-            kind.to_owned()
-        } else {
-            format!("{kind} {name}")
-        };
-        if object.modality == "RTSTRUCT" {
-            label.push_str(if loaded_struct {
-                labels.text("（已加载）")
-            } else {
-                labels.text("（待加载验证）")
-            });
-        }
-        if matches!(object.modality.as_str(), "RTPLAN" | "RTDOSE") {
-            let matches_loaded = !object.uid.is_empty()
-                && data.is_some_and(|data| {
-                    let uid = if object.modality == "RTPLAN" {
-                        &data.plan_uid
-                    } else {
-                        &data.dose_uid
-                    };
-                    uid == &object.uid
-                });
-            label.push_str(if matches_loaded && duplicate {
-                labels.text("（已加载 UID，具体对象有歧义）")
-            } else if matches_loaded {
-                labels.text("（当前已加载）")
-            } else {
-                labels.text("（未加载）")
-            });
-        }
-        if duplicate && !object.uid.is_empty() {
-            label.push_str(labels.text("（UID 重复，引用有歧义）"));
-        }
-        let prefix = match object.modality.as_str() {
-            "RTSTRUCT" | "RTPLAN" | "RTDOSE" => object.modality.clone(),
-            _ => format!("object:{}", key_component(&object.modality)),
-        };
-        let mut key = format!("{prefix}:{}", key_component(&object.uid));
-        if duplicate || object.uid.is_empty() {
-            key.push_str(&format!("#object:{index}"));
-        }
-        nodes.push(DisplayNode {
-            key,
-            label,
-            object: Some(index),
-            loaded_struct,
-            children: Vec::new(),
-        });
+        nodes.push(object_display_node(object, index, data, labels, duplicate));
         parents.push(None);
     }
 
@@ -435,6 +509,7 @@ fn key_component(value: &str) -> String {
         .replace('#', "%23")
 }
 
+#[cfg(test)]
 fn push_container(
     nodes: &mut Vec<DisplayNode>,
     parents: &mut Vec<Option<usize>>,
@@ -454,6 +529,7 @@ fn push_container(
     index
 }
 
+#[cfg(test)]
 fn unassociated_node(
     nodes: &mut Vec<DisplayNode>,
     parents: &mut Vec<Option<usize>>,
@@ -472,6 +548,7 @@ fn unassociated_node(
     })
 }
 
+#[cfg(test)]
 fn take_subtree(
     index: usize,
     nodes: &mut [Option<DisplayNode>],

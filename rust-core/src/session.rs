@@ -173,6 +173,54 @@ impl StudySession {
     pub fn snapshot_revision(&self) -> u64 {
         self.snapshot_revision
     }
+
+    /// P5：复制指定 ROI 为新对象（续编号）；仅修改内存工作副本，不写盘。
+    pub fn duplicate_roi(&mut self, index: usize) -> Result<Arc<DicomData>, CoreError> {
+        let Some(source) = self.data.rois.get(index) else {
+            return Err(CoreError::Load("ROI 索引不存在。".into()));
+        };
+        let max_number = self
+            .data
+            .rois
+            .iter()
+            .map(|r| r.number)
+            .fold(0_i32, i32::max);
+        let mut rois: Vec<DicomRoi> = (*self.data.rois).clone();
+        rois.push(DicomRoi {
+            name: format!("{} (copy)", source.name),
+            number: max_number + 1,
+            contours: source.contours.clone(),
+            color: source.color,
+        });
+        self.commit_roi_edit(rois)
+    }
+
+    /// P5：从当前结构删除指定 ROI；仅修改内存工作副本，不写盘。
+    pub fn delete_roi(&mut self, index: usize) -> Result<Arc<DicomData>, CoreError> {
+        if index >= self.data.rois.len() {
+            return Err(CoreError::Load("ROI 索引不存在。".into()));
+        }
+        let mut rois: Vec<DicomRoi> = (*self.data.rois).clone();
+        rois.remove(index);
+        self.commit_roi_edit(rois)
+    }
+
+    /// 提交 ROI 工作副本：克隆数据、替换 ROI 列表、赋新内容 revision；不入来源缓存。
+    fn commit_roi_edit(&mut self, rois: Vec<DicomRoi>) -> Result<Arc<DicomData>, CoreError> {
+        let mut data = (*self.data).clone();
+        data.rois = Arc::new(rois);
+        data.content_revision = format!(
+            "runtime:roi-edit:{}:{}",
+            self.data.content_revision, self.snapshot_revision
+        );
+        self.snapshot_revision = self
+            .snapshot_revision
+            .checked_add(1)
+            .expect("study snapshot revision exhausted");
+        self.data = Arc::new(data);
+        Ok(self.snapshot())
+    }
+
     pub fn select_rt(&mut self, selection: &RtSelection) -> Result<Arc<DicomData>, CoreError> {
         self.select_rt_with_cancel(selection, &AtomicBool::new(false))
     }

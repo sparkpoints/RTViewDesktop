@@ -52,7 +52,6 @@ fn select_workspace(
             WorkspaceTab::Structures => MenuCommand::WorkspaceStructures,
             WorkspaceTab::Dose => MenuCommand::WorkspaceDose,
             WorkspaceTab::ThreeD => MenuCommand::WorkspaceThreeD,
-            WorkspaceTab::Data => MenuCommand::WorkspaceData,
         },
         window,
         cx,
@@ -1664,7 +1663,7 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         assert!(desktop.read(cx).views[0].bounds[2] > 0.);
         run_menu(
             &desktop,
-            crate::menus::MenuCommand::WorkspaceData,
+            crate::menus::MenuCommand::WorkspaceStructures,
             window,
             cx,
         );
@@ -1734,13 +1733,18 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         });
         run_menu(
             &desktop,
-            crate::menus::MenuCommand::WorkspaceData,
+            crate::menus::MenuCommand::WorkspaceStructures,
             window,
             cx,
         );
         run_menu(&desktop, crate::menus::MenuCommand::ResetLayout, window, cx);
-        assert_eq!(desktop.read(cx).workspace.tab, WorkspaceTab::Data);
-        run_menu(&desktop, crate::menus::MenuCommand::View3D, window, cx);
+        assert_eq!(desktop.read(cx).workspace.tab, WorkspaceTab::Structures);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceThreeD,
+            window,
+            cx,
+        );
         assert_eq!(desktop.read(cx).workspace.tab, WorkspaceTab::ThreeD);
         assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::Wireframe);
         assert!(desktop.read(cx).requests.is_current(5, &ticket));
@@ -1785,7 +1789,7 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         window.double_click(("image-title", 2_usize), cx);
         run_menu(
             &desktop,
-            crate::menus::MenuCommand::WorkspaceData,
+            crate::menus::MenuCommand::WorkspaceStructures,
             window,
             cx,
         );
@@ -1838,71 +1842,6 @@ fn panel_edges_and_shortcut_bindings_restore_collapsed_panels(cx: &mut TestAppCo
         window.click("sidebar-edge", cx);
         window.render_frame(cx);
         assert!(desktop.read(cx).workspace.sidebar_open);
-    })
-    .unwrap();
-}
-
-#[gpui_kit::test]
-fn tree_keyboard_navigation_and_object_detail(cx: &mut TestAppContext) {
-    let (handle, desktop) = setup(cx);
-    cx.update(|cx| {
-        cx.bind_keys([
-            gpui_kit::KeyBinding::new("up", super::TreeUp, Some("rtview-tree")),
-            gpui_kit::KeyBinding::new("down", super::TreeDown, Some("rtview-tree")),
-            gpui_kit::KeyBinding::new("left", super::TreeLeft, Some("rtview-tree")),
-            gpui_kit::KeyBinding::new("right", super::TreeRight, Some("rtview-tree")),
-            gpui_kit::KeyBinding::new("enter", super::TreeSelect, Some("rtview-tree")),
-            gpui_kit::KeyBinding::new("delete", super::TreeClear, Some("rtview-tree")),
-        ])
-    });
-    inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, window, cx| {
-        run_menu(
-            &desktop,
-            crate::menus::MenuCommand::WorkspaceData,
-            window,
-            cx,
-        );
-        // 点击根节点标签：树获得焦点并记录焦点 key。
-        window.click("data-label-ct", cx);
-        window.render_frame(cx);
-        assert_eq!(desktop.read(cx).tree_focus.as_deref(), Some("ct"));
-        // 右键逐级下降：ct → RTSTRUCT → RTPLAN → RTDOSE（demo 引用链）。
-        window.press("right", cx);
-        assert_eq!(
-            desktop.read(cx).tree_focus.as_deref(),
-            Some("RTSTRUCT:demo.struct")
-        );
-        window.press("right", cx);
-        assert_eq!(
-            desktop.read(cx).tree_focus.as_deref(),
-            Some("RTPLAN:demo.plan")
-        );
-        window.press("right", cx);
-        assert_eq!(
-            desktop.read(cx).tree_focus.as_deref(),
-            Some("RTDOSE:demo.dose")
-        );
-        // 左键：RTDOSE 无子级，回到父级 RTPLAN。
-        window.press("left", cx);
-        assert_eq!(
-            desktop.read(cx).tree_focus.as_deref(),
-            Some("RTPLAN:demo.plan")
-        );
-        // Up/Down：RTPLAN 是 RTSTRUCT 唯一子级，同层步进保持原位。
-        window.press("down", cx);
-        assert_eq!(
-            desktop.read(cx).tree_focus.as_deref(),
-            Some("RTPLAN:demo.plan")
-        );
-        // Enter 打开对象详情（计划事实 + Beam 表）；Delete 清除选择。
-        window.press("enter", cx);
-        assert_eq!(desktop.read(cx).tree_detail, Some(1));
-        window.render_frame(cx);
-        assert!(window.find("object-detail").visible());
-        window.press("delete", cx);
-        assert!(desktop.read(cx).tree_focus.is_none());
-        assert!(desktop.read(cx).selected_roi.is_none());
     })
     .unwrap();
 }
@@ -2115,34 +2054,6 @@ fn workspace_context_and_responsive_layout_matrix(cx: &mut TestAppContext) {
                 assert!(window.try_find("roi-0-0").is_some());
                 run_menu(
                     &desktop,
-                    crate::menus::MenuCommand::WorkspaceData,
-                    window,
-                    cx,
-                );
-                if width < 1180. {
-                    run_menu(
-                        &desktop,
-                        crate::menus::MenuCommand::ToggleSidebar,
-                        window,
-                        cx,
-                    );
-                }
-                for id in [
-                    "patient-info",
-                    "patient-ct",
-                    "patient-rs",
-                    "patient-plan",
-                    "patient-dose",
-                    "rt-select-RTSTRUCT",
-                    "rt-select-RTPLAN",
-                    "rt-select-RTDOSE",
-                ] {
-                    assert!(window.try_find(id).is_some());
-                }
-                assert!(window.try_find("roi-0-0").is_none());
-                assert!(window.try_find("dose-all").is_none());
-                run_menu(
-                    &desktop,
                     crate::menus::MenuCommand::WorkspaceOverview,
                     window,
                     cx,
@@ -2297,7 +2208,7 @@ fn patient_rs_collapse_and_roi_header_checks_preserve_identity_and_channel_scope
             desktop
                 .read(cx)
                 .display_collapsed
-                .contains("RTSTRUCT:demo.struct")
+                .contains("data:RTSTRUCT:demo.struct")
         );
         assert_eq!(desktop.read(cx).selected_roi, selection);
         assert!(
@@ -2381,8 +2292,6 @@ fn patient_rt_dropdown_selection_uses_transaction_and_empty_subset_is_noop(
     let data = cx
         .update_window(handle, |_, window, cx| {
             let data = desktop.update(cx, |view, cx| {
-                // DATA 工作区保留全部对象选择，但不展示 ROI 列表。
-                view.workspace.select(crate::workspace::WorkspaceTab::Data);
                 let ticket = view.requests.start(0);
                 view.toggle_roi_subset(&[], 0, cx);
                 assert!(view.requests.is_current(0, &ticket));
@@ -2391,7 +2300,6 @@ fn patient_rt_dropdown_selection_uses_transaction_and_empty_subset_is_noop(
                 view.data.as_ref().unwrap().clone()
             });
             window.render_frame(cx);
-            assert!(window.try_find("roi-0-0").is_none());
             data
         })
         .unwrap();
@@ -2444,7 +2352,8 @@ fn patient_dose_dropdown_handles_multiple_objects_none_and_auto(cx: &mut TestApp
     let (data, alternate, rx) = cx
         .update_window(handle, |_, _, cx| {
             desktop.update(cx, |view, cx| {
-                view.workspace.select(crate::workspace::WorkspaceTab::Data);
+                // 隐藏查看器（原 Data 页语义）：apply_loaded 不再发切片/投影任务，事件通道只含 RT 加载结果。
+                view.workspace.layout = crate::workspace::ViewerLayout::Dvh;
                 view.pool = CpuPool::new(7, 1);
                 let (tx, rx) = async_channel::bounded(32);
                 view.tx = tx;

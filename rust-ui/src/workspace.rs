@@ -5,16 +5,14 @@ pub enum WorkspaceTab {
     Structures,
     Dose,
     ThreeD,
-    Data,
 }
 
 impl WorkspaceTab {
-    pub const ALL: [(Self, &'static str, &'static str); 5] = [
+    pub const ALL: [(Self, &'static str, &'static str); 4] = [
         (Self::Overview, "workspace-overview", "概览"),
         (Self::Structures, "workspace-structures", "结构"),
         (Self::Dose, "workspace-dose", "剂量与 DVH"),
         (Self::ThreeD, "workspace-3d", "3D"),
-        (Self::Data, "workspace-data", "患者数据管理"),
     ];
 
     fn index(self) -> usize {
@@ -23,7 +21,6 @@ impl WorkspaceTab {
             Self::Structures => 1,
             Self::Dose => 2,
             Self::ThreeD => 3,
-            Self::Data => 4,
         }
     }
 
@@ -34,13 +31,12 @@ impl WorkspaceTab {
             Self::Structures => "structures",
             Self::Dose => "dose",
             Self::ThreeD => "3d",
-            Self::Data => "data",
         }
     }
 
     pub fn default_layout(self) -> ViewerLayout {
         match self {
-            Self::Overview | Self::Structures | Self::Data => ViewerLayout::Image,
+            Self::Overview | Self::Structures => ViewerLayout::Image,
             Self::Dose => ViewerLayout::DoseDvh,
             Self::ThreeD => ViewerLayout::Wireframe,
         }
@@ -190,7 +186,7 @@ pub struct WorkspaceState {
     pub analysis_mode: AnalysisMode,
     pub analysis_fallback: AnalysisPane,
     pub analysis_maximized: Option<AnalysisPane>,
-    layouts: [ViewerLayout; 5],
+    layouts: [ViewerLayout; 4],
     pub sidebar_open: bool,
     pub inspector_open: bool,
     pub maximized: Option<FocusedViewer>,
@@ -231,13 +227,6 @@ impl WorkspaceState {
         self.compact_panel = None;
         self.maximized = None;
         self.analysis_maximized = None;
-        if self.tab == WorkspaceTab::Data {
-            self.select(match layout {
-                ViewerLayout::Image | ViewerLayout::AxialFocus => WorkspaceTab::Overview,
-                ViewerLayout::Wireframe => WorkspaceTab::ThreeD,
-                ViewerLayout::Dvh | ViewerLayout::DoseDvh => WorkspaceTab::Dose,
-            });
-        }
         self.layout = layout;
         self.layouts[self.tab.index()] = layout;
     }
@@ -280,18 +269,11 @@ impl WorkspaceState {
     }
 
     pub fn has_objects(&self) -> bool {
-        matches!(
-            self.tab,
-            WorkspaceTab::Overview | WorkspaceTab::Dose | WorkspaceTab::Data
-        )
-    }
-
-    pub fn has_rois(&self) -> bool {
-        self.tab != WorkspaceTab::Data
+        matches!(self.tab, WorkspaceTab::Overview | WorkspaceTab::Dose)
     }
 
     pub fn visible_viewers(&self, compact: bool) -> ([bool; 3], bool) {
-        if self.tab == WorkspaceTab::Data || compact && self.compact_panel.is_some() {
+        if compact && self.compact_panel.is_some() {
             return ([false; 3], false);
         }
         match self.maximized {
@@ -321,12 +303,11 @@ impl WorkspaceState {
     }
 
     fn shows_analysis_pane(&self, pane: AnalysisPane) -> bool {
-        let shows_analysis = self.tab != WorkspaceTab::Data
-            && match self.maximized {
-                Some(FocusedViewer::Dvh) => true,
-                Some(_) => false,
-                None => matches!(self.layout, ViewerLayout::Dvh | ViewerLayout::DoseDvh),
-            };
+        let shows_analysis = match self.maximized {
+            Some(FocusedViewer::Dvh) => true,
+            Some(_) => false,
+            None => matches!(self.layout, ViewerLayout::Dvh | ViewerLayout::DoseDvh),
+        };
         shows_analysis
             && match self.analysis_maximized {
                 Some(maximized) => maximized == pane,
@@ -339,9 +320,7 @@ impl WorkspaceState {
     }
 
     pub fn toggle_analysis_maximized(&mut self, pane: AnalysisPane) {
-        if self.tab == WorkspaceTab::Data
-            || !matches!(self.layout, ViewerLayout::Dvh | ViewerLayout::DoseDvh)
-        {
+        if !matches!(self.layout, ViewerLayout::Dvh | ViewerLayout::DoseDvh) {
             return;
         }
         self.maximized = None;
@@ -376,12 +355,12 @@ impl WorkspaceState {
     }
 
     /// 全部标签页的布局快照，供偏好持久化读取。
-    pub fn layouts(&self) -> [ViewerLayout; 5] {
+    pub fn layouts(&self) -> [ViewerLayout; 4] {
         self.layouts
     }
 
     /// 由落盘偏好恢复各标签页布局；当前标签页立即生效。
-    pub fn set_layouts(&mut self, layouts: [ViewerLayout; 5]) {
+    pub fn set_layouts(&mut self, layouts: [ViewerLayout; 4]) {
         self.layouts = layouts;
         self.layout = layouts[self.tab.index()];
     }

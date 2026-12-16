@@ -69,7 +69,6 @@ actions!(
         WorkspaceStructures,
         WorkspaceDose,
         WorkspaceThreeD,
-        WorkspaceData,
         DoseVertical,
         DoseHorizontal,
         DoseAxial,
@@ -595,8 +594,6 @@ fn result_outcome<T>(result: &Result<T, CoreError>) -> Outcome {
 pub struct Desktop {
     lang: Lang,
     focus: FocusHandle,
-    /// 树容器专用焦点：仅树被聚焦时方向键绑定（rtview-tree 上下文）生效，不与输入框冲突。
-    tree_handle: FocusHandle,
     window: AnyWindowHandle,
     pool: CpuPool,
     requests: RequestTracker,
@@ -659,8 +656,8 @@ pub struct Desktop {
     tree_model: crate::display_tree::TreeModel,
     /// 树键盘焦点节点的 key（不含 `data:` 前缀）；None 表示树未聚焦。
     tree_focus: Option<String>,
-    /// 对象详情面板对应的扫描对象索引（树行打开）。
-    tree_detail: Option<usize>,
+    /// 数据树容器焦点句柄；`rtview-tree` 键上下文由此激活。
+    tree_handle: FocusHandle,
     roi_search: Entity<InputState>,
     spatial_focus: Option<SpatialFocus>,
     spatial_error: Option<&'static str>,
@@ -857,6 +854,15 @@ impl Desktop {
         cx.notify();
     }
 
+    /// 菜单与快捷键入口：已启用则停用；未启用则启用并展开定位（勾选语义）。
+    pub fn toggle_module_from_menu(&mut self, module: Module, cx: &mut Context<Self>) {
+        if self.module_prefs.is_enabled(module) {
+            self.toggle_module_enabled(module, cx);
+        } else {
+            self.reveal_module(module, cx);
+        }
+    }
+
     pub fn toggle_module_open(&mut self, module: Module, cx: &mut Context<Self>) {
         if !self.module_prefs.open.remove(&module) {
             self.module_prefs.open.insert(module);
@@ -908,6 +914,7 @@ impl Desktop {
             },
             restorable: self.workspace.maximized.is_some()
                 || self.workspace.analysis_maximized.is_some(),
+            modules: std::array::from_fn(|index| self.module_prefs.is_enabled(Module::ALL[index])),
         }
     }
 
@@ -925,14 +932,12 @@ impl Desktop {
             MenuCommand::WorkspaceOverview
             | MenuCommand::WorkspaceStructures
             | MenuCommand::WorkspaceDose
-            | MenuCommand::WorkspaceThreeD
-            | MenuCommand::WorkspaceData => {
+            | MenuCommand::WorkspaceThreeD => {
                 self.workspace.select(match command {
                     MenuCommand::WorkspaceOverview => WorkspaceTab::Overview,
                     MenuCommand::WorkspaceStructures => WorkspaceTab::Structures,
                     MenuCommand::WorkspaceDose => WorkspaceTab::Dose,
-                    MenuCommand::WorkspaceThreeD => WorkspaceTab::ThreeD,
-                    _ => WorkspaceTab::Data,
+                    _ => WorkspaceTab::ThreeD,
                 });
                 self.cursor_patient = None;
                 self.tracker = None;
@@ -954,7 +959,7 @@ impl Desktop {
                 self.save_prefs();
             }
             MenuCommand::DoseVertical | MenuCommand::DoseHorizontal
-                if state.tab != WorkspaceTab::Data && state.mode == Mode::DoseDvh =>
+                if state.mode == Mode::DoseDvh =>
             {
                 let compact = WorkspaceState::is_compact(window.viewport_size().width.into());
                 if compact && command == MenuCommand::DoseHorizontal {
@@ -969,9 +974,7 @@ impl Desktop {
                 self.tracker = None;
                 self.save_prefs();
             }
-            MenuCommand::DoseAxial | MenuCommand::DoseThreeView
-                if state.tab != WorkspaceTab::Data && state.mode == Mode::DoseDvh =>
-            {
+            MenuCommand::DoseAxial | MenuCommand::DoseThreeView if state.mode == Mode::DoseDvh => {
                 self.workspace
                     .set_dose_image_mode(if command == MenuCommand::DoseAxial {
                         DoseImageMode::Axial
@@ -1067,7 +1070,6 @@ impl Desktop {
         self.objects.clear();
         self.tree_model.invalidate();
         self.tree_focus = None;
-        self.tree_detail = None;
         self.rois.clear();
         self.color_subscriptions.clear();
         self.meshes.clear();
@@ -1210,7 +1212,6 @@ impl Desktop {
         window.focus(&focus, cx);
         let mut this = Self {
             focus,
-            tree_handle,
             window: window.window_handle(),
             pool: CpuPool::new(10, 3),
             requests: RequestTracker::with_trace(10, TraceRecorder::from_env()),
@@ -1273,7 +1274,7 @@ impl Desktop {
             display_collapsed: HashSet::new(),
             tree_model: crate::display_tree::TreeModel::new(),
             tree_focus: None,
-            tree_detail: None,
+            tree_handle,
             roi_search,
             spatial_focus: None,
             spatial_error: None,
@@ -2271,9 +2272,8 @@ impl Desktop {
         self.session = Some(study.session);
         self.objects = study.objects;
         self.tree_model.invalidate();
-        // 树重建后旧焦点/详情索引失效，清除避免指向不存在的行。
+        // 树重建后旧焦点失效，清除避免指向不存在的行。
         self.tree_focus = None;
-        self.tree_detail = None;
         if !same_structure {
             self.meshes.clear();
             self.mesh_bounds.clear();
@@ -3993,10 +3993,8 @@ impl Desktop {
     }
 
     fn roi_details(&self, id: &RoiId, name: &str) -> String {
-        self.s().format(
-            "roi_details",
-            &[name.into(), id.number.to_string(), id.struct_uid.clone()],
-        )
+        self.s()
+            .format("roi_details", &[name.into(), id.number.to_string()])
     }
 
     fn dvh_rows(&self) -> Vec<DvhTableRow> {
@@ -4663,7 +4661,7 @@ impl Desktop {
             .into_any_element()
     }
 
-    /// 右侧模块面板：按 `Module::ALL` 顺序的可折叠区段；开关与展开状态持久化。
+    /// 右侧模块面板：按 `Module::ALL` 顺序的可折叠区段；启停在视图→模块菜单，展开状态持久化。
     fn module_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         // 宽度由外层容器（可拖拽分组或紧凑模式包装）提供。
         let mut panel = div()
@@ -4704,7 +4702,6 @@ impl Desktop {
             }
             panel = panel.child(self.module_section(module, cx));
         }
-        panel = panel.child(self.module_settings(cx));
         panel.text_xs().into_any_element()
     }
 
@@ -4730,16 +4727,6 @@ impl Desktop {
                     .flex_1()
                     .min_w_0()
                     .child(self.s().text(module.label())),
-            )
-            .child(
-                button(
-                    format!("module-hide-{}", module.key()),
-                    self.s().text("隐藏"),
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_module_enabled(module, cx);
-                })),
             );
         let mut section = div()
             .id(format!("module-{}", module.key()))
@@ -4765,73 +4752,14 @@ impl Desktop {
         section.into_any_element()
     }
 
-    fn module_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_kit::base::CheckboxState;
-        let mut view = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(self.s().text("模块开关"));
-        for module in Module::ALL {
-            let enabled = self.module_prefs.is_enabled(module);
-            let owner = cx.entity().downgrade();
-            view = view.child(
-                gpui_kit::base::Checkbox::new(ElementId::Name(
-                    format!("module-enabled-{}", module.key()).into(),
-                ))
-                .state(if enabled {
-                    CheckboxState::Checked
-                } else {
-                    CheckboxState::Unchecked
-                })
-                .flex()
-                .items_center()
-                .gap_2()
-                .p_1()
-                .text_xs()
-                .child(
-                    div()
-                        .w(px(14.))
-                        .h(px(14.))
-                        .border_1()
-                        .rounded_sm()
-                        .border_color(rgb(0x718096))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(if enabled { "✓" } else { " " }),
-                )
-                .child(module.label())
-                .on_change(move |_, _, _, cx| {
-                    cx.stop_propagation();
-                    let _ = owner.update(cx, |this, cx| {
-                        this.toggle_module_enabled(module, cx);
-                    });
-                }),
-            );
-        }
-        view.into_any_element()
-    }
-
     fn plan_section(&self, _cx: &mut Context<Self>) -> AnyElement {
         let mut view = div().flex().flex_col().gap_1();
         if let Some(data) = &self.data {
             view = view
                 .child(self.s().format("plan", &[format!("{}", data.plan_name)]))
-                .child(
-                    self.s()
-                        .format("ct_series", &[data.series_instance_uid.clone()]),
-                )
-                .child(format!("RTSTRUCT：{}", data.struct_uid))
-                .child(format!("RTPLAN：{}", data.plan_uid))
                 .child(if data.dose_grid.is_some() {
-                    self.s().format(
-                        "dose_summary",
-                        &[
-                            format!("{}", data.dose_uid),
-                            format!("{:.2}", data.total_dose),
-                        ],
-                    )
+                    self.s()
+                        .format("dose_summary", &[format!("{:.2}", data.total_dose)])
                 } else {
                     self.s().text("当前未加载剂量").into()
                 });
@@ -4852,11 +4780,7 @@ impl Desktop {
             view = view
                 .child(self.s().format(
                     "selected_roi",
-                    &[
-                        format!("{}", roi.name),
-                        format!("{}", roi.number),
-                        format!("{}", id.struct_uid),
-                    ],
+                    &[format!("{}", roi.name), format!("{}", roi.number)],
                 ))
                 .child(
                     self.s()
@@ -5203,7 +5127,6 @@ impl Desktop {
                     format!("{:.2}", focus.patient[2]),
                     format!("{:?}", focus.voxel),
                     format!("{}", focus.revision),
-                    format!("{}", focus.frame_uid),
                 ],
             ));
         }
@@ -5349,42 +5272,12 @@ impl Desktop {
         list.into_any_element()
     }
 
-    fn patient_info(&self) -> AnyElement {
-        let mut summary = div().id("patient-info").flex().flex_col().gap_1();
-        if let Some(data) = &self.data {
-            let details = self.s().format(
-                "patient_summary",
-                &[
-                    data.plan_name.clone(),
-                    format!("{:.2}", data.total_dose),
-                    data.fractions.to_string(),
-                    data.machine_id.clone(),
-                ],
-            );
-            summary = summary.child(
-                button(
-                    "loaded-context",
-                    format!("{} · {}", data.patient_name, data.patient_id),
-                    false,
-                )
-                .w_full()
-                .min_w_0()
-                .truncate()
-                .tooltip(details),
-            );
-        } else {
-            summary = summary.child(self.s().text("暂无影像数据"));
-        }
-        #[cfg(test)]
-        let summary = summary.test_support();
-        summary.into_any_element()
-    }
-
-    fn rt_selector(&self, modality: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    fn rt_selector(&self, modality: &str, cx: &mut Context<Self>) -> AnyElement {
+        let modality = modality.to_owned();
         let uid = self
             .data
             .as_ref()
-            .map(|data| match modality {
+            .map(|data| match modality.as_str() {
                 "RTSTRUCT" => data.struct_uid.as_str(),
                 "RTPLAN" => data.plan_uid.as_str(),
                 _ => data.dose_uid.as_str(),
@@ -5408,7 +5301,7 @@ impl Desktop {
                 return self.s().text("成功加载").to_owned();
             }
             self.s()
-                .text(match modality {
+                .text(match modality.as_str() {
                     "RTSTRUCT" => "未加载结构",
                     "RTPLAN" => "未加载计划",
                     _ => "未加载剂量",
@@ -5460,7 +5353,7 @@ impl Desktop {
             .w_full()
             .min_w_0()
             .truncate()
-            .tooltip(format!("{label}\n{uid}"))
+            .tooltip(format!("{label}"))
             .disabled(self.loading || self.session.is_none())
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
@@ -5468,6 +5361,7 @@ impl Desktop {
                     let owner = owner.clone();
                     let source = source.clone();
                     let uid = uid.clone();
+                    let modality = modality.clone();
                     menu = menu.item(
                         PopupMenuItem::new(label.clone())
                             .checked(*checked)
@@ -5489,7 +5383,7 @@ impl Desktop {
                                             return;
                                         }
                                     }
-                                    this.select_rt(modality, uid.clone(), cx);
+                                    this.select_rt(&modality, uid.clone(), cx);
                                 });
                             }),
                     );
@@ -5497,412 +5391,6 @@ impl Desktop {
                 menu
             })
             .into_any_element()
-    }
-
-    fn patient_data_node(
-        &self,
-        node: &crate::display_tree::DisplayNode,
-        uid_counts: &HashMap<(&str, &str), usize>,
-        related: &HashSet<usize>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let key = format!("data:{}", node.key);
-        let open = !self.display_collapsed.contains(&key);
-        let focused = self.tree_focus.as_deref() == Some(node.key.as_str());
-        let related_hit = node.object.is_some_and(|index| related.contains(&index));
-        let node_key = node.key.clone();
-        let mut label = div()
-            .id(format!("data-label-{}", node.key))
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(node.label.clone())
-            .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.tree_handle, cx);
-                this.apply_tree_event(TreeEvent::Activate(node_key.clone()), cx);
-            }));
-        if focused {
-            label = label.text_color(rgb(0x9fd0f0));
-        } else if related_hit {
-            label = label.text_color(rgb(0x86b8d8));
-        }
-        let mut row = div().flex().items_center().gap_2().min_w_0();
-        if focused {
-            row = row.bg(rgb(0x22303e)).rounded_sm();
-        }
-        #[cfg(test)]
-        let label = label.test_support();
-        row = row
-            .child(
-                button(
-                    format!("data-node-{}", node.key),
-                    if open { "▾" } else { "▸" },
-                    false,
-                )
-                .tooltip(node.label.clone())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.apply_tree_event(TreeEvent::Toggle(key.clone()), cx);
-                })),
-            )
-            .child(label);
-        let mut details = div()
-            .id(format!("data-details-{}", node.key))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .min_w_0()
-            .overflow_x_scroll()
-            .text_xs()
-            .text_color(rgb(0xaabccc));
-        if let Some(index) = node.object {
-            let object = &self.objects[index];
-            let modality = match object.modality.as_str() {
-                "RTSTRUCT" => "RTSTRUCT",
-                "RTPLAN" => "RTPLAN",
-                _ => "RTDOSE",
-            };
-            let uid = object.uid.clone();
-            let unique = !uid.is_empty() && uid_counts.get(&(modality, uid.as_str())) == Some(&1);
-            let revision = object.content_revision.clone();
-            let source = self
-                .data
-                .as_ref()
-                .map(|data| data.ct_content_revision.clone());
-            row = row.child(
-                button(
-                    format!("data-load-{index}"),
-                    self.s().text("加载此对象"),
-                    false,
-                )
-                .disabled(!unique || self.loading || self.session.is_none())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this
-                        .data
-                        .as_ref()
-                        .map(|data| data.ct_content_revision.clone())
-                        != source
-                    {
-                        return;
-                    }
-                    let matches: Vec<_> = this
-                        .objects
-                        .iter()
-                        .filter(|item| item.modality == modality && item.uid == uid)
-                        .collect();
-                    if matches.len() != 1 || matches[0].content_revision != revision {
-                        return;
-                    }
-                    this.select_rt(modality, Some(uid.clone()), cx);
-                })),
-            );
-            let path = if object.file_path.as_os_str().is_empty() {
-                self.s().text("合成演示（无来源文件）").to_owned()
-            } else {
-                object.file_path.display().to_string()
-            };
-            let mut lines = vec![
-                format!("{}: {path}", self.s().text("文件")),
-                format!("SOP: {}", object.uid),
-            ];
-            if !object.description.is_empty() {
-                lines.push(object.description.clone());
-            }
-            if !object.ref_struct_uid.is_empty() {
-                lines.push(format!("RTSTRUCT ← {}", object.ref_struct_uid));
-            }
-            if !object.ref_plan_uid.is_empty() {
-                lines.push(format!("RTPLAN ← {}", object.ref_plan_uid));
-            }
-            if object.modality == "RTSTRUCT" {
-                lines.push(format!("ROI: {}", object.roi_count));
-            }
-            for line in lines {
-                details = details.child(div().min_w_0().child(line));
-            }
-        } else if node.key == "ct" {
-            if let Some(data) = &self.data {
-                details = details
-                    .child(
-                        self.s()
-                            .format("series", &[data.series_instance_uid.clone()]),
-                    )
-                    .child(
-                        self.s()
-                            .format("frame_uid", &[data.frame_of_reference_uid.clone()]),
-                    )
-                    .child(self.s().format(
-                        "grid",
-                        &[
-                            data.width.to_string(),
-                            data.height.to_string(),
-                            data.slice_count.to_string(),
-                        ],
-                    ));
-            }
-        }
-        let mut tree = div().flex().flex_col().gap_2().min_w_0().child(row);
-        if open {
-            tree = tree.child(div().ml(px(30.)).min_w_0().child(details));
-            for child in &node.children {
-                tree = tree.child(
-                    div()
-                        .ml(px(18.))
-                        .pl_3()
-                        .min_w_0()
-                        .border_l_1()
-                        .border_color(rgb(0x344b5f))
-                        .child(self.patient_data_node(child, uid_counts, related, cx)),
-                );
-            }
-        }
-        tree.into_any_element()
-    }
-
-    fn patient_data_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let folder = self
-            .session
-            .as_ref()
-            .and_then(|session| {
-                session
-                    .lock()
-                    .unwrap()
-                    .store()
-                    .source_folder()
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| self.s().text("合成演示（无来源文件）").to_owned());
-        let mut view = div()
-            .id("workspace-data-view")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .gap_3()
-            .p_3()
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.s().text("患者数据管理")),
-            );
-        if self.data.is_none() {
-            return view
-                .child(self.s().text("暂无影像数据，请先导入研究。"))
-                .into_any_element();
-        }
-        view = view
-            .child(
-                div()
-                    .min_w_0()
-                    .text_sm()
-                    .child(format!("{}: {folder}", self.s().text("来源目录"))),
-            )
-            .child(
-                div().text_xs().text_color(rgb(0xaabccc)).child(
-                    self.s()
-                        .text("当前 CT 与目录中的 RT 数据；层级按声明的引用组织。"),
-                ),
-            );
-        let nodes = self
-            .tree_model
-            .nodes(&self.objects, self.data.as_deref(), self.lang);
-        let mut uid_counts = HashMap::new();
-        for object in &self.objects {
-            *uid_counts
-                .entry((object.modality.as_str(), object.uid.as_str()))
-                .or_insert(0usize) += 1;
-        }
-        // 引用链连带：高亮与焦点对象相互声明引用的对象。
-        let related: HashSet<usize> = self
-            .tree_focus
-            .as_deref()
-            .and_then(|key| object_index_for_key(&nodes, key))
-            .map(|index| {
-                crate::display_tree::related_object_indices(&self.objects, index)
-                    .into_iter()
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(index) = self.tree_detail {
-            if self.objects.get(index).is_some() {
-                view = view.child(self.object_detail(index, cx));
-            }
-        }
-        let mut tree = div()
-            .id("patient-tree")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .min_w_0()
-            .track_focus(&self.tree_handle)
-            .key_context("rtview-tree");
-        for node in nodes.iter() {
-            tree = tree.child(
-                div()
-                    .min_w_0()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(0x18232e))
-                    .border_1()
-                    .border_color(rgb(0x344b5f))
-                    .child(self.patient_data_node(node, &uid_counts, &related, cx)),
-            );
-        }
-        view = view.child(tree);
-        #[cfg(test)]
-        let view = view.test_support();
-        view.into_any_element()
-    }
-
-    /// 树行对象详情：计划事实 + Beam 表（仅当已加载计划即该对象时），结构/剂量概要。
-    fn object_detail(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let object = &self.objects[index];
-        let name = if object.label.trim().is_empty() {
-            object.file_name.as_str()
-        } else {
-            object.label.as_str()
-        };
-        let loaded = self
-            .data
-            .as_ref()
-            .is_some_and(|data| match object.modality.as_str() {
-                "RTSTRUCT" => data.struct_uid == object.uid,
-                "RTPLAN" => data.plan_uid == object.uid,
-                "RTDOSE" => data.dose_uid == object.uid,
-                _ => false,
-            });
-        let title = format!(
-            "{}{}{}",
-            object.modality,
-            if name.is_empty() {
-                String::new()
-            } else {
-                format!(" {name}")
-            },
-            if loaded {
-                self.s().text("（当前已加载）")
-            } else {
-                self.s().text("（未加载）")
-            }
-        );
-        let mut detail = div()
-            .id("object-detail")
-            .min_w_0()
-            .p_3()
-            .rounded_md()
-            .bg(rgb(0x18232e))
-            .border_1()
-            .border_color(rgb(0x4a6a85))
-            .text_xs()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        button("object-detail-close", self.s().text("关闭"), false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.tree_detail = None;
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            );
-        let path = if object.file_path.as_os_str().is_empty() {
-            self.s().text("合成演示（无来源文件）").to_owned()
-        } else {
-            object.file_path.display().to_string()
-        };
-        let mut facts = vec![
-            format!("{}: {path}", self.s().text("文件")),
-            format!("UID: {}", object.uid),
-        ];
-        if !object.description.is_empty() {
-            facts.push(object.description.clone());
-        }
-        if !object.ref_struct_uid.is_empty() {
-            facts.push(format!("RTSTRUCT ← {}", object.ref_struct_uid));
-        }
-        if !object.ref_plan_uid.is_empty() {
-            facts.push(format!("RTPLAN ← {}", object.ref_plan_uid));
-        }
-        if object.modality == "RTSTRUCT" {
-            facts.push(format!("ROI: {}", object.roi_count));
-        }
-        for fact in facts {
-            detail = detail.child(div().min_w_0().child(fact));
-        }
-        if object.modality == "RTPLAN" && loaded {
-            if let Some(data) = &self.data {
-                if data.beams().is_empty() {
-                    detail = detail.child(self.s().text("暂无 Beam 信息").to_owned());
-                }
-                let value = |text: &str| {
-                    if text.is_empty() {
-                        "—".to_owned()
-                    } else {
-                        text.to_owned()
-                    }
-                };
-                for beam in data.beams() {
-                    detail = detail.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .border_t_1()
-                            .border_color(rgb(0x344252))
-                            .pt_1()
-                            .child(
-                                div()
-                                    .text_color(rgb(0xe2edf5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!(
-                                        "Beam {} · {}",
-                                        value(&beam.number),
-                                        value(&beam.name)
-                                    )),
-                            )
-                            .child(format!(
-                                "{} · {} · {}",
-                                value(&beam.beam_type),
-                                value(&beam.radiation_type),
-                                value(&beam.machine)
-                            ))
-                            .child(format!(
-                                "{}: {} · {}: {}°",
-                                self.s().text("标称能量"),
-                                value(&beam.energy),
-                                self.s().text("起始机架角"),
-                                value(&beam.gantry_angle)
-                            ))
-                            .child(format!(
-                                "{}: {}",
-                                self.s().text("控制点数"),
-                                beam.control_points
-                            )),
-                    );
-                }
-            }
-        }
-        #[cfg(test)]
-        let detail = detail.test_support();
-        detail.into_any_element()
     }
 
     /// 树行事件（鼠标点击与键盘导航）单点应用。
@@ -5914,13 +5402,22 @@ impl Desktop {
                 }
             }
             TreeEvent::Activate(key) => {
-                let nodes = self
-                    .tree_model
-                    .nodes(&self.objects, self.data.as_deref(), self.lang);
-                if let Some(index) = object_index_for_key(&nodes, &key) {
-                    self.tree_detail = Some(index);
+                self.tree_focus = Some(key.clone());
+                // 对象行激活同时加载对应 RT 对象（复选框幂等；空/重复 UID 交由下拉消歧）。
+                if let Some(index) = self.object_index_for_key(&key) {
+                    let (modality, uid) = {
+                        let object = &self.objects[index];
+                        (
+                            object.modality.clone(),
+                            if object.uid.is_empty() {
+                                None
+                            } else {
+                                Some(object.uid.clone())
+                            },
+                        )
+                    };
+                    self.select_rt(&modality, uid, cx);
                 }
-                self.tree_focus = Some(key);
             }
             TreeEvent::Move(direction) => self.tree_move(direction),
             TreeEvent::Clear => {
@@ -5947,6 +5444,8 @@ impl Desktop {
             return;
         };
         let collapsed_key = format!("data:{}", focus_key);
+        // 可展开性：有子节点，或已加载对象行/已加载结构容器（展开区为 ROI 表/信息面板）。
+        let expandable = rows[current].has_children || self.node_expandable(&rows[current].key);
         match direction {
             TreeDirection::Up | TreeDirection::Down => {
                 let siblings: Vec<usize> = match rows[current].parent {
@@ -5966,7 +5465,7 @@ impl Desktop {
                 }
             }
             TreeDirection::Right => {
-                if !rows[current].has_children {
+                if !expandable {
                     return;
                 }
                 if self.display_collapsed.remove(&collapsed_key) {
@@ -5977,7 +5476,7 @@ impl Desktop {
                 }
             }
             TreeDirection::Left => {
-                if rows[current].has_children && !self.display_collapsed.contains(&collapsed_key) {
+                if expandable && !self.display_collapsed.contains(&collapsed_key) {
                     self.display_collapsed.insert(collapsed_key);
                     return; // 原为展开：本次按键收起。
                 }
@@ -5999,178 +5498,9 @@ impl Desktop {
         if !self.patients.is_empty() {
             sidebar = sidebar.child(self.patient_list(cx));
         }
-        sidebar = sidebar.child(self.patient_info());
-        let ct = self.data.as_ref().map_or_else(
-            || self.s().text("暂无影像数据").to_owned(),
-            |data| format!("{} × {} × {}", data.width, data.height, data.slice_count),
-        );
-        let ct = div()
-            .id("patient-ct")
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().w(px(36.)).text_sm().child("CT"))
-            .child(div().text_xs().child(ct));
-        #[cfg(test)]
-        let ct = ct.test_support();
-        sidebar = sidebar.child(ct);
-        for (modality, label, section_id) in [
-            ("RTPLAN", "RP", "patient-plan"),
-            ("RTDOSE", "RD", "patient-dose"),
-            ("RTSTRUCT", "RS", "patient-rs"),
-        ] {
-            let mut header = div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(div().w(px(36.)).flex_shrink_0().text_sm().child(label))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(self.rt_selector(modality, cx)),
-                );
-            let mut section = div().id(section_id).flex().flex_col().gap_2();
-            if modality == "RTSTRUCT" && self.workspace.has_rois() && !self.rois.is_empty() {
-                let key = format!(
-                    "RTSTRUCT:{}",
-                    self.data
-                        .as_ref()
-                        .map_or("", |data| data.struct_uid.as_str())
-                );
-                let open = !self.display_collapsed.contains(&key);
-                header = header.child(
-                    button(
-                        format!("tree-expand-{key}"),
-                        if open { "▾" } else { "▸" },
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.display_collapsed.remove(&key) {
-                            this.display_collapsed.insert(key.clone());
-                        }
-                        cx.notify();
-                    })),
-                );
-                section = section.child(header);
-                if open {
-                    section = section.child(self.roi_tree(cx));
-                }
-            } else {
-                section = section.child(header);
-            }
-            if let Some(data) = &self.data {
-                if modality == "RTDOSE" {
-                    if let Some(grid) = &data.dose_grid {
-                        let shape = grid.shape();
-                        section = section.child(
-                            div()
-                                .id("dose-basic-info")
-                                .ml(px(36.))
-                                .min_w_0()
-                                .p_2()
-                                .rounded_md()
-                                .bg(rgb(0x18232e))
-                                .border_1()
-                                .border_color(rgb(0x344b5f))
-                                .text_color(rgb(0xc5d5e3))
-                                .text_xs()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(format!(
-                                    "{}: {:.2} Gy",
-                                    self.s().text("网格最大剂量"),
-                                    data.total_dose
-                                ))
-                                .child(format!(
-                                    "{}: {} × {} × {}",
-                                    self.s().text("剂量网格"),
-                                    shape[2],
-                                    shape[1],
-                                    shape[0]
-                                ))
-                                .child(format!(
-                                    "{}: {:.2} × {:.2} × {:.2} mm",
-                                    self.s().text("体素间距"),
-                                    data.dose_spacing.0,
-                                    data.dose_spacing.1,
-                                    data.dose_spacing.2
-                                )),
-                        );
-                    }
-                } else if modality == "RTPLAN" && !data.plan_uid.is_empty() {
-                    let mut info = div()
-                        .id("beam-info")
-                        .ml(px(36.))
-                        .min_w_0()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgb(0x18232e))
-                        .border_1()
-                        .border_color(rgb(0x344b5f))
-                        .text_color(rgb(0xc5d5e3))
-                        .text_xs()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(format!("{}: {}", self.s().text("分次数"), data.fractions));
-                    if data.beams().is_empty() {
-                        info = info.child(self.s().text("暂无 Beam 信息"));
-                    }
-                    let value = |text: &str| {
-                        if text.is_empty() {
-                            "—".to_owned()
-                        } else {
-                            text.to_owned()
-                        }
-                    };
-                    for beam in data.beams() {
-                        info = info.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .border_t_1()
-                                .border_color(rgb(0x344252))
-                                .pt_1()
-                                .child(
-                                    div()
-                                        .text_color(rgb(0xe2edf5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(format!(
-                                            "Beam {} · {}",
-                                            value(&beam.number),
-                                            value(&beam.name)
-                                        )),
-                                )
-                                .child(format!(
-                                    "{} · {} · {}",
-                                    value(&beam.beam_type),
-                                    value(&beam.radiation_type),
-                                    value(&beam.machine)
-                                ))
-                                .child(format!(
-                                    "{}: {} · {}: {}°",
-                                    self.s().text("标称能量"),
-                                    value(&beam.energy),
-                                    self.s().text("起始机架角"),
-                                    value(&beam.gantry_angle)
-                                ))
-                                .child(format!(
-                                    "{}: {}",
-                                    self.s().text("控制点数"),
-                                    beam.control_points
-                                )),
-                        );
-                    }
-                    section = section.child(info);
-                }
-            }
-            #[cfg(test)]
-            let section = section.test_support();
-            sidebar = sidebar.child(section);
-        }
+        // P5 #1：RustStation 式数据树——患者根节点；CT/RP/RD/RS 同级平铺，
+        // 依赖关系由 related_object_indices 后台计算做连带高亮，不嵌套。
+        sidebar = sidebar.child(self.data_tree(cx));
         if let Some(data) = &self.data {
             let warnings = crate::display_tree::loaded_relationship_warnings(
                 &self.objects,
@@ -6195,6 +5525,621 @@ impl Desktop {
         #[cfg(test)]
         let sidebar = sidebar.test_support();
         sidebar.into_any_element()
+    }
+
+    /// P5 #1：数据树容器——`rtview-tree` 键上下文与焦点；焦点对象的 UID 引用链做连带高亮。
+    fn data_tree(&self, cx: &mut Context<Self>) -> AnyElement {
+        let nodes = self
+            .tree_model
+            .nodes(&self.objects, self.data.as_deref(), self.lang);
+        let related: HashSet<usize> = self
+            .tree_focus
+            .as_ref()
+            .and_then(|key| self.object_index_for_key(key))
+            .map(|index| {
+                crate::display_tree::related_object_indices(&self.objects, index)
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut tree = div()
+            .id("sidebar-tree")
+            .key_context("rtview-tree")
+            .track_focus(&self.tree_handle)
+            .flex()
+            .flex_col()
+            .gap_1();
+        for node in nodes.iter() {
+            tree = tree.child(self.tree_node(node, 0, &related, cx));
+        }
+        #[cfg(test)]
+        let tree = tree.test_support();
+        tree.into_any_element()
+    }
+
+    /// 单个树行：缩进、展开箭头、对象复选框、标签与该 modality 首行的选择下拉。
+    fn tree_node(
+        &self,
+        node: &crate::display_tree::DisplayNode,
+        depth: usize,
+        related: &HashSet<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self
+            .display_collapsed
+            .contains(&format!("data:{}", node.key));
+        let expandable = self.node_expandable(&node.key);
+        let row_id = self.tree_row_id(node, depth);
+        let focused = self.tree_focus.as_deref() == Some(node.key.as_str());
+        let is_related = node.object.is_some_and(|index| related.contains(&index));
+        let mut row = div()
+            .id(row_id)
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(12. * depth as f32))
+            .rounded_sm()
+            .px_1();
+        if focused {
+            row = row.bg(rgb(0x243d5a));
+        } else if is_related {
+            row = row.bg(rgb(0x2c3a4f));
+        }
+        if expandable {
+            let collapsed_key = format!("data:{}", node.key);
+            row = row.child(
+                button(
+                    format!("tree-expand-{}", node.key),
+                    if collapsed { "▸" } else { "▾" },
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply_tree_event(TreeEvent::Toggle(collapsed_key.clone()), cx);
+                })),
+            );
+        }
+        if let Some(index) = node.object {
+            let object = &self.objects[index];
+            row = row.child(self.object_checkbox(&node.key, object, cx));
+        }
+        // 行标签：RD 行追加总剂量；根行保留旧 loaded-context 按钮与摘要提示。
+        let mut label = node.label.clone();
+        if let Some(index) = node.object {
+            let object = &self.objects[index];
+            if object.modality == "RTDOSE" && object.total_dose > 0. {
+                label = format!(
+                    "{} · {} {:.2} Gy",
+                    label,
+                    self.s().text("总剂量"),
+                    object.total_dose
+                );
+            }
+        }
+        let key = node.key.clone();
+        if depth == 0 && self.data.is_some() {
+            let details = self.data.as_ref().map(|data| {
+                self.s().format(
+                    "patient_summary",
+                    &[
+                        data.plan_name.clone(),
+                        format!("{:.2}", data.total_dose),
+                        data.fractions.to_string(),
+                        data.machine_id.clone(),
+                    ],
+                )
+            });
+            let label = button("loaded-context", label, false)
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.apply_tree_event(TreeEvent::Activate(key.clone()), cx);
+                    window.focus(&this.tree_handle, cx);
+                }));
+            let label = match details {
+                Some(details) => label.tooltip(details),
+                None => label,
+            };
+            row = row.child(label);
+        } else {
+            let label_div = div()
+                .id(format!("tree-label-{}", node.key))
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .truncate()
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.apply_tree_event(TreeEvent::Activate(key.clone()), cx);
+                    window.focus(&this.tree_handle, cx);
+                }));
+            #[cfg(test)]
+            let label_div = label_div.test_support();
+            row = row.child(label_div);
+        }
+        // 每个 modality 的首行携带 rt_selector 下拉（自动 / 不加载 / 重复 UID 消歧）。
+        if let Some(index) = node.object {
+            let object = &self.objects[index];
+            let modality = object.modality.as_str();
+            let first = self
+                .objects
+                .iter()
+                .position(|other| other.modality == modality)
+                == Some(index);
+            if first && matches!(modality, "RTPLAN" | "RTDOSE" | "RTSTRUCT") {
+                row = row.child(
+                    div()
+                        .w(px(110.))
+                        .flex_shrink_0()
+                        .child(self.rt_selector(modality, cx)),
+                );
+            }
+        }
+        #[cfg(test)]
+        let row = row.test_support();
+        let mut column = div().flex().flex_col().gap_1();
+        column = column.child(row.into_any_element());
+        if !collapsed {
+            if expandable {
+                column = column.child(self.tree_expand_area(node, cx));
+            }
+            for child in &node.children {
+                column = column.child(self.tree_node(child, depth + 1, related, cx));
+            }
+        }
+        column.into_any_element()
+    }
+
+    /// 行 id：根行与各 modality 首行保留旧 id；其余为 `tree-row-{key}`。
+    fn tree_row_id(&self, node: &crate::display_tree::DisplayNode, depth: usize) -> String {
+        if depth == 0 {
+            return "patient-info".to_owned();
+        }
+        if node.key == "ct" {
+            return "patient-ct".to_owned();
+        }
+        if let Some(index) = node.object {
+            let modality = self.objects[index].modality.as_str();
+            let first = self
+                .objects
+                .iter()
+                .position(|object| object.modality == modality)
+                == Some(index);
+            if first {
+                match modality {
+                    "RTPLAN" => return "patient-plan".to_owned(),
+                    "RTDOSE" => return "patient-dose".to_owned(),
+                    "RTSTRUCT" => return "patient-rs".to_owned(),
+                    _ => {}
+                }
+            }
+        }
+        format!("tree-row-{}", node.key)
+    }
+
+    /// 展开区：RS 已加载行/已加载结构容器显示 ROI 工具栏与表格；RD 显示剂量基础信息；RP 显示 Beam 信息。
+    fn tree_expand_area(
+        &self,
+        node: &crate::display_tree::DisplayNode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_rs = node.loaded_struct
+            || node.object.is_some_and(|index| {
+                let object = &self.objects[index];
+                object.modality == "RTSTRUCT" && self.object_loaded(object)
+            });
+        let mut area = div().flex().flex_col().gap_2().pl(px(24.));
+        if is_rs && !self.rois.is_empty() {
+            area = area.child(self.roi_toolbar(cx));
+            area = area.child(self.roi_tree(cx));
+        }
+        let is_rd = node.object.is_some_and(|index| {
+            let object = &self.objects[index];
+            object.modality == "RTDOSE" && self.object_loaded(object)
+        });
+        if is_rd {
+            if let Some(data) = &self.data {
+                if let Some(info) = self.dose_basic_info(data) {
+                    area = area.child(info);
+                }
+            }
+        }
+        let is_rp = node.object.is_some_and(|index| {
+            let object = &self.objects[index];
+            object.modality == "RTPLAN" && self.object_loaded(object)
+        });
+        if is_rp {
+            if let Some(data) = &self.data {
+                if let Some(info) = self.beam_info(data) {
+                    area = area.child(info);
+                }
+            }
+        }
+        area.into_any_element()
+    }
+
+    /// 剂量基础信息（原侧栏 RD 区面板）。
+    fn dose_basic_info(&self, data: &DicomData) -> Option<AnyElement> {
+        let grid = data.dose_grid.as_ref()?;
+        let shape = grid.shape();
+        Some(
+            div()
+                .id("dose-basic-info")
+                .min_w_0()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(0x18232e))
+                .border_1()
+                .border_color(rgb(0x344b5f))
+                .text_color(rgb(0xc5d5e3))
+                .text_xs()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(format!(
+                    "{}: {:.2} Gy",
+                    self.s().text("网格最大剂量"),
+                    data.total_dose
+                ))
+                .child(format!(
+                    "{}: {} × {} × {}",
+                    self.s().text("剂量网格"),
+                    shape[2],
+                    shape[1],
+                    shape[0]
+                ))
+                .child(format!(
+                    "{}: {:.2} × {:.2} × {:.2} mm",
+                    self.s().text("体素间距"),
+                    data.dose_spacing.0,
+                    data.dose_spacing.1,
+                    data.dose_spacing.2
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// Beam 信息（原侧栏 RP 区面板）。
+    fn beam_info(&self, data: &DicomData) -> Option<AnyElement> {
+        if data.plan_uid.is_empty() {
+            return None;
+        }
+        let mut info = div()
+            .id("beam-info")
+            .min_w_0()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(0x18232e))
+            .border_1()
+            .border_color(rgb(0x344b5f))
+            .text_color(rgb(0xc5d5e3))
+            .text_xs()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(format!("{}: {}", self.s().text("分次数"), data.fractions));
+        if data.beams().is_empty() {
+            info = info.child(self.s().text("暂无 Beam 信息"));
+        }
+        let value = |text: &str| {
+            if text.is_empty() {
+                "—".to_owned()
+            } else {
+                text.to_owned()
+            }
+        };
+        for beam in data.beams() {
+            info = info.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(rgb(0x344252))
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_color(rgb(0xe2edf5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!(
+                                "Beam {} · {}",
+                                value(&beam.number),
+                                value(&beam.name)
+                            )),
+                    )
+                    .child(format!(
+                        "{} · {} · {}",
+                        value(&beam.beam_type),
+                        value(&beam.radiation_type),
+                        value(&beam.machine)
+                    ))
+                    .child(format!(
+                        "{}: {} · {}: {}°",
+                        self.s().text("标称能量"),
+                        value(&beam.energy),
+                        self.s().text("起始机架角"),
+                        value(&beam.gantry_angle)
+                    ))
+                    .child(format!(
+                        "{}: {}",
+                        self.s().text("控制点数"),
+                        beam.control_points
+                    )),
+            );
+        }
+        Some(info.into_any_element())
+    }
+
+    /// 对象行复选框：当前加载目标指示；点击选择该对象（幂等），空 UID 禁用。
+    fn object_checkbox(
+        &self,
+        key: &str,
+        object: &RtObjectInfo,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::base::Checkbox {
+        use gpui_kit::base::CheckboxState;
+        let checked = self.object_loaded(object);
+        let uid = object.uid.clone();
+        let modality = object.modality.clone();
+        let owner = cx.entity().downgrade();
+        gpui_kit::base::Checkbox::new(ElementId::Name(format!("tree-select-{key}").into()))
+            .state(if checked {
+                CheckboxState::Checked
+            } else {
+                CheckboxState::Unchecked
+            })
+            .disabled(uid.is_empty())
+            .accessibility_label(format!(
+                "{} {}",
+                object.modality.as_str(),
+                if checked {
+                    self.s().text("（已加载）")
+                } else {
+                    self.s().text("（未加载）")
+                }
+            ))
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .text_xs()
+            .text_color(rgb(if checked { 0xd6e1ec } else { 0x718096 }))
+            .child(
+                div()
+                    .w(px(14.))
+                    .h(px(14.))
+                    .border_1()
+                    .rounded_sm()
+                    .border_color(rgb(0x718096))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if checked { "✓" } else { " " }),
+            )
+            .on_change(move |_, _, _, cx| {
+                cx.stop_propagation();
+                if uid.is_empty() {
+                    return;
+                }
+                let _ = owner.update(cx, |this, cx| {
+                    this.select_rt(&modality, Some(uid.clone()), cx);
+                });
+            })
+    }
+
+    /// 对象是否为当前加载目标（uid 非空且与快照对应 uid 匹配）。
+    fn object_loaded(&self, object: &RtObjectInfo) -> bool {
+        if object.uid.is_empty() {
+            return false;
+        }
+        self.data
+            .as_ref()
+            .is_some_and(|data| match object.modality.as_str() {
+                "RTSTRUCT" => data.struct_uid == object.uid,
+                "RTPLAN" => data.plan_uid == object.uid,
+                _ => data.dose_uid == object.uid,
+            })
+    }
+
+    /// 节点是否可展开：已加载对象行或已加载结构容器。
+    fn node_expandable(&self, key: &str) -> bool {
+        self.node_info(key).is_some_and(|(object, loaded_struct)| {
+            loaded_struct || object.is_some_and(|index| self.object_loaded(&self.objects[index]))
+        })
+    }
+
+    fn object_index_for_key(&self, key: &str) -> Option<usize> {
+        self.node_info(key).and_then(|(object, _)| object)
+    }
+
+    /// 按 key 查找节点，返回（对象索引，已加载结构容器）；引用不逃逸局部树。
+    fn node_info(&self, key: &str) -> Option<(Option<usize>, bool)> {
+        fn find<'a>(
+            nodes: &'a [crate::display_tree::DisplayNode],
+            key: &str,
+        ) -> Option<&'a crate::display_tree::DisplayNode> {
+            for node in nodes {
+                if node.key == key {
+                    return Some(node);
+                }
+                if let Some(found) = find(&node.children, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let nodes = self
+            .tree_model
+            .nodes(&self.objects, self.data.as_deref(), self.lang);
+        find(&nodes, key).map(|node| (node.object, node.loaded_struct))
+    }
+
+    /// ROI 工具栏：显示全部 / 全部隐藏 / 复制 / 删除（后两者操作内存工作副本）。
+    fn roi_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let disabled = self.selected_roi.is_none() || self.loading;
+        let toolbar = div()
+            .id("roi-toolbar")
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                button("roi-all", self.s().text("显示全部"), false)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_all_rois(true, cx))),
+            )
+            .child(
+                button("roi-none", self.s().text("全部隐藏"), false)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_all_rois(false, cx))),
+            )
+            .child(
+                button("roi-copy", self.s().text("复制"), false)
+                    .disabled(disabled)
+                    .tooltip(self.s().text("复制为新 ROI"))
+                    .on_click(cx.listener(|this, _, _, cx| this.duplicate_selected_roi(cx))),
+            )
+            .child(
+                button("roi-del", self.s().text("删除"), false)
+                    .disabled(disabled)
+                    .tooltip(self.s().text("从结构中删除所选 ROI"))
+                    .on_click(cx.listener(|this, _, _, cx| this.delete_selected_roi(cx))),
+            );
+        #[cfg(test)]
+        let toolbar = toolbar.test_support();
+        toolbar.into_any_element()
+    }
+
+    fn set_all_rois(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.roi_explorer.clear_solo(0);
+        for roi in &mut self.rois {
+            roi.visible[0] = on;
+        }
+        self.visibility_changed(0, cx);
+    }
+
+    fn duplicate_selected_roi(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_roi.clone() else {
+            return;
+        };
+        let Some(index) = self.rois.iter().position(|roi| roi.id == id) else {
+            return;
+        };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let outcome = {
+            let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+            guard.duplicate_roi(index)
+        };
+        match outcome {
+            Ok(snapshot) => {
+                // 副本以 max+1 编号，提交后即快照中的最高编号；直接取用以对齐 selected_roi，避免差一错位。
+                let number = snapshot
+                    .rois
+                    .iter()
+                    .map(|roi| roi.number)
+                    .max()
+                    .unwrap_or(0);
+                let new_id = RoiId {
+                    struct_uid: snapshot.struct_uid.clone(),
+                    number,
+                };
+                self.apply_roi_edit(snapshot, Some(new_id), cx);
+            }
+            Err(error) => {
+                self.status = Message::failure("roi_edit_failed", error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn delete_selected_roi(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_roi.clone() else {
+            return;
+        };
+        let Some(index) = self.rois.iter().position(|roi| roi.id == id) else {
+            return;
+        };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let outcome = {
+            let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+            guard.delete_roi(index)
+        };
+        match outcome {
+            Ok(snapshot) => self.apply_roi_edit(snapshot, None, cx),
+            Err(error) => {
+                self.status = Message::failure("roi_edit_failed", error);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 应用 session 返回的 ROI 工作副本：重建 ROI 列表、失效几何与 DVH 缓存。
+    /// 编辑仅存内存不落盘；切换 RT 对象即从来源重载并丢弃。
+    fn apply_roi_edit(
+        &mut self,
+        snapshot: Arc<DicomData>,
+        select: Option<RoiId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.invalidate(false);
+        let previous: HashMap<RoiId, ([u8; 3], [bool; 3], bool)> = self
+            .rois
+            .iter()
+            .map(|roi| (roi.id.clone(), (roi.color, roi.visible, roi.dvh_selected)))
+            .collect();
+        self.rois = snapshot
+            .rois
+            .iter()
+            .map(|roi| {
+                let id = snapshot.roi_id(roi);
+                let (color, visible, dvh_selected) = previous
+                    .get(&id)
+                    .copied()
+                    .unwrap_or((roi.color, [false; 3], false));
+                RoiView {
+                    id,
+                    name: roi.name.clone(),
+                    color,
+                    visible,
+                    dvh_selected,
+                    picker: None,
+                }
+            })
+            .collect();
+        let struct_uid = snapshot.struct_uid.clone();
+        for object in &mut self.objects {
+            if object.modality == "RTSTRUCT" && object.uid == struct_uid {
+                object.roi_count = snapshot.rois.len() as i32;
+            }
+        }
+        // 几何已变更：线框与包围盒必须重建（apply_loaded 的 same_structure 路径不会清）。
+        self.meshes.clear();
+        self.mesh_bounds.clear();
+        self.bbox = None;
+        self.data = Some(snapshot);
+        match select {
+            Some(id) => self.selected_roi = Some(id),
+            None => {
+                let stale = self.selected_roi.as_ref().is_some_and(|id| {
+                    self.data
+                        .as_ref()
+                        .map_or(true, |data| data.roi(id).is_none())
+                });
+                if stale {
+                    self.selected_roi = None;
+                }
+            }
+        }
+        self.tree_model.invalidate();
+        self.status = Message::new(
+            "ROI 工作副本已更新（仅内存，不落盘）",
+            "ROI working copy updated (memory only, not saved)",
+        );
+        self.request_slices();
+        self.request_projection();
+        cx.notify();
     }
 
     fn roi_checkbox(
@@ -6671,16 +6616,10 @@ impl Render for Desktop {
                 crate::menus::MenuCommand::ViewDvh,
             ),
         ] {
-            view_controls = view_controls.child(
-                button(
-                    id,
-                    label,
-                    self.workspace.tab != WorkspaceTab::Data && self.workspace.layout == mode,
-                )
-                .on_click(
+            view_controls =
+                view_controls.child(button(id, label, self.workspace.layout == mode).on_click(
                     cx.listener(move |this, _, window, cx| this.menu_command(command, window, cx)),
-                ),
-            );
+                ));
         }
         let mut tools = toolbar_group("toolbar-tools");
         for (tool, label, id) in [
@@ -6745,7 +6684,6 @@ impl Render for Desktop {
                 WorkspaceTab::Structures => crate::menus::MenuCommand::WorkspaceStructures,
                 WorkspaceTab::Dose => crate::menus::MenuCommand::WorkspaceDose,
                 WorkspaceTab::ThreeD => crate::menus::MenuCommand::WorkspaceThreeD,
-                WorkspaceTab::Data => crate::menus::MenuCommand::WorkspaceData,
             };
             tabs = tabs.child(
                 button(id, self.s().text(label), self.workspace.tab == tab).on_click(
@@ -6754,123 +6692,112 @@ impl Render for Desktop {
             );
         }
         let mut body = div().flex().flex_col().flex_1().min_w_0().min_h_0();
-        if self.workspace.tab != WorkspaceTab::Data {
-            if let Some(viewer) = self.workspace.maximized {
-                body = body.child(match viewer {
-                    FocusedViewer::Image(axis) => self.image_view(axis, cx),
-                    FocusedViewer::Wireframe => self.wire_view(cx),
-                    FocusedViewer::Dvh => self.dvh_panel(cx),
-                });
-            } else if self.workspace.analysis_maximized.is_some() {
-                body = body.child(self.dvh_panel(cx));
-            } else {
-                match self.workspace.layout {
-                    Mode::Image => {
+        if let Some(viewer) = self.workspace.maximized {
+            body = body.child(match viewer {
+                FocusedViewer::Image(axis) => self.image_view(axis, cx),
+                FocusedViewer::Wireframe => self.wire_view(cx),
+                FocusedViewer::Dvh => self.dvh_panel(cx),
+            });
+        } else if self.workspace.analysis_maximized.is_some() {
+            body = body.child(self.dvh_panel(cx));
+        } else {
+            match self.workspace.layout {
+                Mode::Image => {
+                    body = body.child(
+                        v_resizable("quad-rows")
+                            .with_state(&self.quad_rows)
+                            .child(
+                                resizable_panel().size_range(px(90.)..px(f32::MAX)).child(
+                                    h_resizable("quad-top")
+                                        .with_state(&self.quad_top)
+                                        .child(
+                                            resizable_panel()
+                                                .size_range(px(100.)..px(f32::MAX))
+                                                .child(self.image_view(0, cx)),
+                                        )
+                                        .child(
+                                            resizable_panel()
+                                                .size_range(px(100.)..px(f32::MAX))
+                                                .child(self.image_view(1, cx)),
+                                        ),
+                                ),
+                            )
+                            .child(
+                                resizable_panel().size_range(px(90.)..px(f32::MAX)).child(
+                                    h_resizable("quad-bottom")
+                                        .with_state(&self.quad_bottom)
+                                        .child(
+                                            resizable_panel()
+                                                .size_range(px(100.)..px(f32::MAX))
+                                                .child(self.image_view(2, cx)),
+                                        )
+                                        .child(
+                                            resizable_panel()
+                                                .size_range(px(100.)..px(f32::MAX))
+                                                .child(self.wire_view(cx)),
+                                        ),
+                                ),
+                            ),
+                    );
+                }
+                Mode::AxialFocus => {
+                    body = body.child(self.image_view(0, cx));
+                }
+                Mode::Wireframe => {
+                    body = body.child(self.wire_view(cx));
+                }
+                Mode::Dvh => {
+                    body = body.child(self.dvh_panel(cx));
+                }
+                Mode::DoseDvh => {
+                    let images = if self.workspace.dose_image_mode == DoseImageMode::ThreeView {
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.image_view(0, cx))
+                            .child(self.image_view(1, cx))
+                            .child(self.image_view(2, cx))
+                            .into_any_element()
+                    } else {
+                        self.image_view(0, cx)
+                    };
+                    if compact || self.workspace.dose_orientation == DoseOrientation::Vertical {
+                        let height: f32 = window.viewport_size().height.into();
                         body = body.child(
-                            v_resizable("quad-rows")
-                                .with_state(&self.quad_rows)
+                            v_resizable("dose-dvh-stack")
+                                .with_state(&self.dose_stack)
                                 .child(
-                                    resizable_panel().size_range(px(90.)..px(f32::MAX)).child(
-                                        h_resizable("quad-top")
-                                            .with_state(&self.quad_top)
-                                            .child(
-                                                resizable_panel()
-                                                    .size_range(px(100.)..px(f32::MAX))
-                                                    .child(self.image_view(0, cx)),
-                                            )
-                                            .child(
-                                                resizable_panel()
-                                                    .size_range(px(100.)..px(f32::MAX))
-                                                    .child(self.image_view(1, cx)),
-                                            ),
-                                    ),
+                                    resizable_panel()
+                                        .size(px(((height - 180.) * 0.65).max(90.)))
+                                        .size_range(px(90.)..px(f32::MAX))
+                                        .child(images),
                                 )
                                 .child(
-                                    resizable_panel().size_range(px(90.)..px(f32::MAX)).child(
-                                        h_resizable("quad-bottom")
-                                            .with_state(&self.quad_bottom)
-                                            .child(
-                                                resizable_panel()
-                                                    .size_range(px(100.)..px(f32::MAX))
-                                                    .child(self.image_view(2, cx)),
-                                            )
-                                            .child(
-                                                resizable_panel()
-                                                    .size_range(px(100.)..px(f32::MAX))
-                                                    .child(self.wire_view(cx)),
-                                            ),
-                                    ),
+                                    resizable_panel()
+                                        .size_range(px(360.)..px(f32::MAX))
+                                        .child(self.dvh_panel(cx)),
+                                ),
+                        );
+                    } else {
+                        body = body.child(
+                            h_resizable("dose-dvh-split")
+                                .with_state(&self.dose_split)
+                                .child(
+                                    resizable_panel()
+                                        .size_range(px(160.)..px(f32::MAX))
+                                        .child(images),
+                                )
+                                .child(
+                                    resizable_panel()
+                                        .size_range(px(400.)..px(f32::MAX))
+                                        .child(self.dvh_panel(cx)),
                                 ),
                         );
                     }
-                    Mode::AxialFocus => {
-                        body = body.child(self.image_view(0, cx));
-                    }
-                    Mode::Wireframe => {
-                        body = body.child(self.wire_view(cx));
-                    }
-                    Mode::Dvh => {
-                        body = body.child(self.dvh_panel(cx));
-                    }
-                    Mode::DoseDvh => {
-                        let images = if self.workspace.dose_image_mode == DoseImageMode::ThreeView {
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .child(self.image_view(0, cx))
-                                .child(self.image_view(1, cx))
-                                .child(self.image_view(2, cx))
-                                .into_any_element()
-                        } else {
-                            self.image_view(0, cx)
-                        };
-                        if compact || self.workspace.dose_orientation == DoseOrientation::Vertical {
-                            let height: f32 = window.viewport_size().height.into();
-                            body = body.child(
-                                v_resizable("dose-dvh-stack")
-                                    .with_state(&self.dose_stack)
-                                    .child(
-                                        resizable_panel()
-                                            .size(px(((height - 180.) * 0.65).max(90.)))
-                                            .size_range(px(90.)..px(f32::MAX))
-                                            .child(images),
-                                    )
-                                    .child(
-                                        resizable_panel()
-                                            .size_range(px(360.)..px(f32::MAX))
-                                            .child(self.dvh_panel(cx)),
-                                    ),
-                            );
-                        } else {
-                            body = body.child(
-                                h_resizable("dose-dvh-split")
-                                    .with_state(&self.dose_split)
-                                    .child(
-                                        resizable_panel()
-                                            .size_range(px(160.)..px(f32::MAX))
-                                            .child(images),
-                                    )
-                                    .child(
-                                        resizable_panel()
-                                            .size_range(px(400.)..px(f32::MAX))
-                                            .child(self.dvh_panel(cx)),
-                                    ),
-                            );
-                        }
-                    }
                 }
             }
-        }
-        if self.workspace.tab == WorkspaceTab::Data {
-            body = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .child(self.patient_data_view(cx));
         }
         let mut content = div().flex().flex_1().min_w_0().min_h_0();
         if compact {
@@ -6972,9 +6899,6 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, _: &WorkspaceThreeD, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::WorkspaceThreeD, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &WorkspaceData, window, cx| {
-                this.menu_command(crate::menus::MenuCommand::WorkspaceData, window, cx)
-            }))
             .on_action(cx.listener(|this, _: &DoseVertical, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::DoseVertical, window, cx)
             }))
@@ -6993,33 +6917,29 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::ToggleInspector, window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &RevealModulePlan, _, cx| {
-                    this.reveal_module(Module::Plan, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &RevealModulePlan, _, cx| {
+                this.toggle_module_from_menu(Module::Plan, cx)
+            }))
             .on_action(cx.listener(|this, _: &RevealModuleStructures, _, cx| {
-                this.reveal_module(Module::Structures, cx)
+                this.toggle_module_from_menu(Module::Structures, cx)
             }))
             .on_action(cx.listener(|this, _: &RevealModuleIsodose, _, cx| {
-                this.reveal_module(Module::Isodose, cx)
+                this.toggle_module_from_menu(Module::Isodose, cx)
             }))
             .on_action(cx.listener(|this, _: &RevealModuleWindow, _, cx| {
-                this.reveal_module(Module::Window, cx)
+                this.toggle_module_from_menu(Module::Window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &RevealModuleDvh, _, cx| this.reveal_module(Module::Dvh, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &RevealModuleWash, _, cx| {
-                    this.reveal_module(Module::Wash, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &RevealModuleDvh, _, cx| {
+                this.toggle_module_from_menu(Module::Dvh, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RevealModuleWash, _, cx| {
+                this.toggle_module_from_menu(Module::Wash, cx)
+            }))
             .on_action(cx.listener(|this, _: &RevealModuleExport, _, cx| {
-                this.reveal_module(Module::Export, cx)
+                this.toggle_module_from_menu(Module::Export, cx)
             }))
             .on_action(cx.listener(|this, _: &RevealModuleSpatial, _, cx| {
-                this.reveal_module(Module::Spatial, cx)
+                this.toggle_module_from_menu(Module::Spatial, cx)
             }))
             .on_action(cx.listener(|this, _: &TreeUp, _, cx| {
                 this.apply_tree_event(TreeEvent::Move(TreeDirection::Up), cx)
@@ -7246,18 +7166,6 @@ fn flatten_visible(
             out[index].children = child_indices;
         }
     }
-}
-
-fn object_index_for_key(nodes: &[crate::display_tree::DisplayNode], key: &str) -> Option<usize> {
-    for node in nodes {
-        if node.key == key {
-            return node.object;
-        }
-        if let Some(index) = object_index_for_key(&node.children, key) {
-            return Some(index);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

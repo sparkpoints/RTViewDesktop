@@ -27,7 +27,7 @@ pub struct WorkspacePrefs {
     pub inspector_width: f32,
     pub sidebar_open: bool,
     pub inspector_open: bool,
-    pub layouts: [ViewerLayout; 5],
+    pub layouts: [ViewerLayout; 4],
     pub dose_orientation: DoseOrientation,
     pub dose_image_mode: DoseImageMode,
     pub analysis_mode: AnalysisMode,

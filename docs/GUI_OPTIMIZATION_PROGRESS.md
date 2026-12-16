@@ -13,12 +13,13 @@
 | P2 左侧数据树增强 | ✅ 完成（代码 + 测试全绿） | 树模型缓存（引用代计数）、键盘导航、对象详情面板、引用链连带；见下「P2 已做项」 |
 | P3 主窗口/面板设置优化 | ✅ 完成（代码 + 测试全绿） | 折叠条、宽度记忆（持久化）、快捷键、WorkspaceState 统一落盘；见下「P3 已做项」 |
 | P4 数据管理增强 | ✅ 完成（P4-1/P4-2/P4-3 代码 + 测试全绿） | 导入队列与进度、加载结果过期校验、多患者列表；见下「P4 已做项」 |
+| P5 侧栏数据树与 ROI 编辑 | ✅ 完成（代码 + 测试全绿） | RustStation 式平铺树（CT/RP/RD/RS + 复选框）、ROI 复制/删除内存工作副本、菜单模块开关、删除 Data 页、信息保护；见下「P5 已做项」 |
 
 ## 当前状态（2026-12-16）
 
 - **编译：通过**，无新增警告。
   `cargo check -p rtview-desktop --locked` → Finished，零警告（仅 `block v0.1.6` 的 future-incompat 提示，与本项目无关）。
-- **测试：全绿（181 + 5 通过 / 0 失败 / 1 ignored）**（`cargo test -p rtview-desktop --locked`）。
+- **测试：全绿（184 + 5 通过 / 0 失败 / 1 ignored）**（`cargo test -p rtview-desktop --locked`）。
 - **workspace 检查**：`cargo check --workspace --locked` 有**预存在编译错误，全部在 `sfrt-core/`（SFRT 迁移工作流，untracked，非 P1 GUI 改动）**：`contour/mod.rs`、`contour/rings.rs`、`geometry/layers.rs`、`lattice/scp_ac_hcp.rs`、`scart/stv.rs`、`output/rtstruct.rs`（unresolved imports `geometry_to_contours`/`keep_poly`、unstable `more_float_constants`、`usize: Neg` 等）。`rtview-desktop` 不依赖 `sfrt-core`，故 P1 的 `cargo check -p rtview-desktop --locked` 通过。**接手 P1 后续无需处理 sfrt-core；若需 workspace 全绿，属 SFRT 工作流范围。**
 
 ### 已解决的预存在失败（非 P1 引入，随本轮一并修掉以满足 P1 全绿验收）
@@ -127,6 +128,32 @@
 3. **`close_patient` 保持单患者全清**：`close_patient_retires_study_and_rejects_every_stale_lane` 依赖此行为；多患者分支仅在 `!loading && patients.len() > 1` 时生效。
 4. **`close_patient_at` 下标语义**：关闭非当前患者仅调整 `current`（`current > index` 时减 1）；关闭当前患者切到 `index.min(len-1)`；列表空时转 `close_patient` 全清；当前患者加载中拒绝关闭。
 
+## P5 已做项（2026-12-16，代码 + 测试全绿；P5 #1 侧栏数据树 + 前置 #2/#3/#4）
+
+### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `rust-ui/src/app.rs` | ① **侧栏数据树**：删除 `patient_info()`，`display_set` 中段重建为 `data_tree()`（id `sidebar-tree` + `key_context("rtview-tree")` + `track_focus(&tree_handle)`）；新增 `tree_node`/`tree_row_id`/`tree_expand_area`/`dose_basic_info`/`beam_info`/`object_checkbox`/`object_loaded`/`node_expandable`/`object_index_for_key`/`node_info`。② **ROI 工具栏**：`roi_toolbar`（`roi-all`/`roi-none`/`roi-copy`/`roi-del`）+ `set_all_rois`/`duplicate_selected_roi`/`delete_selected_roi`/`apply_roi_edit`（内存工作副本：重建 ROI 列表、失效网格/包围盒/DVH、更新 RTSTRUCT roi_count、请求切片与投影）。③ **键盘导航**：`tree_handle` 字段；`apply_tree_event` Activate 分支置 `tree_focus` 并 `select_rt`；`tree_move` 用 `node_expandable` 判定可展开。④ `rt_selector` 签名改 `&str`。 |
+| `rust-ui/src/display_tree.rs` | 新增 `flat_tree_in`（患者根 → CT/RP/RD/RS 同级平铺，顺序 CT→RP→RD→RS）、`object_display_node`（平铺/嵌套共用，标签用人类可读 label/文件名 + 加载态，**不显示原始 UID/路径**）；`related_object_indices` 后台计算依赖用于连带高亮。 |
+| `rust-core/src/session.rs` | 新增 `duplicate_roi`/`delete_roi`/`commit_roi_edit`（ROI 工作副本：克隆数据、续编号、新 content_revision、不入来源缓存）。**仅内存，不落盘**。 |
+| `rust-ui/src/menus.rs` | 删除 `WorkspaceData` 命令与“患者数据管理”菜单项；`MenuState.modules:[bool;8]` + `module_enabled()`，视图→模块子菜单按启用态打勾；新增 `module_menu_checks_follow_enabled_state` 测试。 |
+| `rust-ui/src/workspace.rs` | 删除 `WorkspaceTab::Data`（“患者数据管理”页）：`ALL` 5→4、`layouts:[ViewerLayout;4]`、移除 `has_rois()` 与各处 Data tab 特判。 |
+| `rust-ui/src/settings.rs` | `WorkspacePrefs.layouts:[ViewerLayout;5]`→`[4]`（随 workspace.rs Data tab 删除）。 |
+| `rust-ui/src/lang.rs` | 新增 ROI 工具栏/树/剂量-Beam 信息/ROI 搜索排序/曲线统计放大等双语文案 + `roi_edit_failed` 格式串。 |
+| `rust-ui/src/sidebar_tests.rs` | 新增 4 测试：平铺树保留旧 ID 与加载指示、对象复选框选中 RT、键盘导航步进/展开、ROI 工具栏复制/删除内存工作副本。 |
+| `rust-ui/src/app_tests.rs` | 树键格式断言改 `data:RTSTRUCT:demo.struct` 等；适配 Data tab 删除。 |
+
+### P5 关键决策记录（接手勿回退）
+
+1. **平铺树顺序与键约定**：CT→RP→RD→RS 同级平铺（与侧栏历史一致）；对象键格式 `"<MODALITY>:<escaped-uid>"`（`key_component` 仅转义 `%:#`），树事件用 `"data:"` 前缀区分（`Toggle("data:<key>")`）。依赖关系（RP→RS、RD→RP）由 `related_object_indices` 后台计算用于连带高亮，**不嵌套**。
+2. **UID/路径隐藏（信息保护）**：树标签用人类可读 `label`/文件名 + 加载态文本，**不显示原始 UID、文件路径、序列号**；UID 仅用于内部键与加载匹配。
+3. **ROI 编辑为内存工作副本**：`duplicate_roi`/`delete_roi`/`commit_roi_edit` 只改内存（克隆 `DicomData`、赋新 `content_revision`、不入来源缓存）；**切换 RT 对象即从来源重载并丢弃**，不跨会话持久、不写盘。`apply_roi_edit` 必须失效网格/包围盒/DVH 并 `tree_model.invalidate()`。**duplicate 编号对齐**：副本以 `max+1` 编号、提交后即快照最高编号，`selected_roi` 须取**快照最大编号**（非 `max+1`），否则 id 错位导致后续 delete 落空（本轮修复的差一 bug）。
+4. **菜单模块开关（#3）**：`MenuState.modules` 索引与 `Module::ALL` 一致，视图→模块子菜单据此打勾；启用/停用仍由 `toggle_module_enabled` 驱动。
+5. **Data 页删除（#2）**：`WorkspaceTab::Data` 及 `MenuCommand::WorkspaceData` 整体移除；`layouts` 数组 5→4，各处 Data tab 特判（`visible_viewers`/`shows_analysis_pane`/`toggle_analysis_maximized`/`set_layout`）同步删除。
+6. **键盘导航经 `apply_tree_event`**：测试 harness 不激活键上下文栈（`window.press` 对 `Some("rtview-tree")` 上下文键不分发），故测试直接调 `apply_tree_event` 驱动；生产 `main.rs` 键绑定不变（树容器 `.track_focus(&tree_handle)`、行点击 `window.focus(&tree_handle)`）。
+7. **gpui Div 须 `.id()` + `#[cfg(test)] .test_support()`**：无 `.id()` 的 `div()` 返回裸 `Div` 无 fluent `on_click`，且必须 `.test_support()` 才能被 `window.find`；`roi-toolbar`/树行 label 两处因此补 ID。
+
 ## 关键决策（接手前必读）
 
 1. **包名是 `rtview-desktop`**（目录 `rust-ui/`）。AGENTS.md 写的 `cargo test -p rust-ui` 是错的，所有命令用 `-p rtview-desktop --locked`。
@@ -149,11 +176,12 @@
 cd <repo-root>
 cargo check -p rtview-desktop --locked                     # 当前通过
 cargo test -p rtview-desktop --locked 2>&1 | grep -E "test result|FAILED"
-# 预期：181 passed; 0 failed; 1 ignored（另 main 二进制 5 passed）
+# 预期：184 passed; 0 failed; 1 ignored（另 main 二进制 5 passed）
 ```
 
-**下一步（P1–P4 全部完成）**：
+**下一步（P1–P5 已完成）**：
 1. （可选）**文件级导入进度**：需 rust-core 解析器插桩（见「P4 关键决策记录」第 3 条）。
 2. （可选）**患者列表增强**：拖拽排序、per-patient ROI 显示状态保留（当前切换患者时 ROI 显示状态重置，与跨研究语义一致）。
+3. （可选）**ROI 编辑持久化**：当前复制/删除仅内存工作副本，切换 RT 即丢弃；如需落盘需扩展 session 写回 RTSTRUCT（与 SFRT 写回路径合并评估）。
 
 每阶段结束跑 `cargo test -p rtview-desktop --locked` 定向/全量，最后跑 workspace 检查。

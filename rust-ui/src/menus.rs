@@ -8,8 +8,8 @@ use crate::app::{
     DoseVertical, English, FitAll, FitSelected, Import, Quit, Reset, ResetLayout, RestoreLayout,
     RevealModuleDvh, RevealModuleExport, RevealModuleIsodose, RevealModulePlan,
     RevealModuleSpatial, RevealModuleStructures, RevealModuleWash, RevealModuleWindow,
-    ToggleInspector, ToggleSidebar, View2D, View3D, ViewAxial, ViewDoseDvh, ViewDvh, WorkspaceData,
-    WorkspaceDose, WorkspaceOverview, WorkspaceStructures, WorkspaceThreeD,
+    ToggleInspector, ToggleSidebar, View2D, View3D, ViewAxial, ViewDoseDvh, ViewDvh, WorkspaceDose,
+    WorkspaceOverview, WorkspaceStructures, WorkspaceThreeD,
 };
 use crate::lang::Lang;
 use crate::modules::Module;
@@ -31,6 +31,17 @@ pub struct MenuState {
     pub sidebar_open: bool,
     pub inspector_open: bool,
     pub restorable: bool,
+    /// 模块启用状态，索引与 `Module::ALL` 一致；视图→模块子菜单据此打勾。
+    pub modules: [bool; 8],
+}
+
+impl MenuState {
+    pub fn module_enabled(&self, module: Module) -> bool {
+        Module::ALL
+            .iter()
+            .position(|m| *m == module)
+            .is_some_and(|index| self.modules[index])
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +52,6 @@ pub enum MenuCommand {
     WorkspaceStructures,
     WorkspaceDose,
     WorkspaceThreeD,
-    WorkspaceData,
     View2D,
     ViewAxial,
     View3D,
@@ -75,7 +85,6 @@ pub fn install(desktop: &Entity<Desktop>, main_window: AnyWindowHandle, cx: &mut
     register::<WorkspaceStructures>(desktop, main_window, MenuCommand::WorkspaceStructures, cx);
     register::<WorkspaceDose>(desktop, main_window, MenuCommand::WorkspaceDose, cx);
     register::<WorkspaceThreeD>(desktop, main_window, MenuCommand::WorkspaceThreeD, cx);
-    register::<WorkspaceData>(desktop, main_window, MenuCommand::WorkspaceData, cx);
     register::<View2D>(desktop, main_window, MenuCommand::View2D, cx);
     register::<ViewAxial>(desktop, main_window, MenuCommand::ViewAxial, cx);
     register::<View3D>(desktop, main_window, MenuCommand::View3D, cx);
@@ -142,8 +151,7 @@ fn text(lang: Lang, cn: &'static str, en: &'static str) -> &'static str {
 
 fn build_menus(state: MenuState) -> Vec<Menu> {
     let label = |cn, en| text(state.lang, cn, en);
-    let viewer = state.tab != WorkspaceTab::Data;
-    let dose = viewer && state.mode == ViewerLayout::DoseDvh;
+    let dose = state.mode == ViewerLayout::DoseDvh;
     vec![
         // macOS 将首个菜单用作应用菜单，文件等业务菜单单独保留。
         Menu::new("RTView").items(vec![MenuItem::action(
@@ -169,20 +177,18 @@ fn build_menus(state: MenuState) -> Vec<Menu> {
                 MenuItem::action(label("剂量与 DVH", "Dose & DVH"), WorkspaceDose)
                     .checked(state.tab == WorkspaceTab::Dose),
                 MenuItem::action("3D", WorkspaceThreeD).checked(state.tab == WorkspaceTab::ThreeD),
-                MenuItem::action(label("患者数据管理", "Patient Data"), WorkspaceData)
-                    .checked(state.tab == WorkspaceTab::Data),
             ])),
             MenuItem::submenu(Menu::new(label("布局", "Layout")).items(vec![
                 MenuItem::action(label("二维视图", "2D View"), View2D)
-                    .checked(viewer && state.mode == ViewerLayout::Image),
+                    .checked(state.mode == ViewerLayout::Image),
                 MenuItem::action(label("轴位聚焦", "Axial Focus"), ViewAxial)
-                    .checked(viewer && state.mode == ViewerLayout::AxialFocus),
+                    .checked(state.mode == ViewerLayout::AxialFocus),
                 MenuItem::action(label("三维视图", "3D View"), View3D)
-                    .checked(viewer && state.mode == ViewerLayout::Wireframe),
+                    .checked(state.mode == ViewerLayout::Wireframe),
                 MenuItem::action(label("DVH 视图", "DVH View"), ViewDvh)
-                    .checked(viewer && state.mode == ViewerLayout::Dvh),
+                    .checked(state.mode == ViewerLayout::Dvh),
                 MenuItem::action(label("影像 + DVH", "Image + DVH"), ViewDoseDvh)
-                    .checked(viewer && state.mode == ViewerLayout::DoseDvh),
+                    .checked(state.mode == ViewerLayout::DoseDvh),
             ])),
             MenuItem::submenu(Menu::new(label("剂量布局", "Dose Layout")).items(vec![
                     item(label("上下排列", "Vertical"), DoseVertical, dose).checked(
@@ -209,14 +215,22 @@ fn build_menus(state: MenuState) -> Vec<Menu> {
                     .checked(dose && state.dose_image_mode == DoseImageMode::ThreeView),
                 ])),
             MenuItem::submenu(Menu::new(label("模块", "Modules")).items(vec![
-                MenuItem::action("计划信息", RevealModulePlan),
-                MenuItem::action("结构", RevealModuleStructures),
-                MenuItem::action("等剂量", RevealModuleIsodose),
-                MenuItem::action("窗宽窗位", RevealModuleWindow),
-                MenuItem::action("DVH", RevealModuleDvh),
-                MenuItem::action("剂量叠加", RevealModuleWash),
-                MenuItem::action("导出", RevealModuleExport),
-                MenuItem::action("空间定位", RevealModuleSpatial),
+                MenuItem::action("计划信息", RevealModulePlan)
+                    .checked(state.module_enabled(Module::Plan)),
+                MenuItem::action("结构", RevealModuleStructures)
+                    .checked(state.module_enabled(Module::Structures)),
+                MenuItem::action("等剂量", RevealModuleIsodose)
+                    .checked(state.module_enabled(Module::Isodose)),
+                MenuItem::action("窗宽窗位", RevealModuleWindow)
+                    .checked(state.module_enabled(Module::Window)),
+                MenuItem::action("DVH", RevealModuleDvh)
+                    .checked(state.module_enabled(Module::Dvh)),
+                MenuItem::action("剂量叠加", RevealModuleWash)
+                    .checked(state.module_enabled(Module::Wash)),
+                MenuItem::action("导出", RevealModuleExport)
+                    .checked(state.module_enabled(Module::Export)),
+                MenuItem::action("空间定位", RevealModuleSpatial)
+                    .checked(state.module_enabled(Module::Spatial)),
             ])),
             MenuItem::separator(),
             MenuItem::action(label("侧栏", "Sidebar"), ToggleSidebar).checked(state.sidebar_open),
@@ -271,6 +285,7 @@ mod tests {
             sidebar_open: true,
             inspector_open: false,
             restorable: false,
+            modules: [true; 8],
         }
     }
 
@@ -367,10 +382,7 @@ mod tests {
                     assert!(!item.is_disabled());
                 }
                 for (index, item) in submenu(&menus[2].items[1]).iter().enumerate() {
-                    assert_eq!(
-                        item.is_checked(),
-                        tab != WorkspaceTab::Data && index == selected
-                    );
+                    assert_eq!(item.is_checked(), index == selected);
                     assert!(!item.is_disabled());
                 }
                 assert_action::<Chinese>(&menus[4].items[0], true, false);
@@ -419,5 +431,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn module_menu_checks_follow_enabled_state() {
+        let mut modules = [false; 8];
+        // ALL[0]=Plan、ALL[7]=Spatial；索引与 Module::ALL 顺序一致。
+        modules[0] = true;
+        modules[7] = true;
+        let menus = build_menus(MenuState { modules, ..state() });
+        let modules_menu = submenu(&menus[2].items[3]);
+        assert_action::<RevealModulePlan>(&modules_menu[0], true, false);
+        assert_action::<RevealModuleStructures>(&modules_menu[1], false, false);
+        assert_action::<RevealModuleIsodose>(&modules_menu[2], false, false);
+        assert_action::<RevealModuleWindow>(&modules_menu[3], false, false);
+        assert_action::<RevealModuleDvh>(&modules_menu[4], false, false);
+        assert_action::<RevealModuleWash>(&modules_menu[5], false, false);
+        assert_action::<RevealModuleExport>(&modules_menu[6], false, false);
+        assert_action::<RevealModuleSpatial>(&modules_menu[7], true, false);
     }
 }
