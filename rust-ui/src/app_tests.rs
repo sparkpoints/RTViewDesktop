@@ -29,25 +29,34 @@ fn setup(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Desktop>) {
 }
 
 fn run_menu(
-    desktop: &Entity<Desktop>, command: crate::menus::MenuCommand,
-    window: &mut gpui_kit::Window, cx: &mut gpui_kit::App,
+    desktop: &Entity<Desktop>,
+    command: crate::menus::MenuCommand,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
 ) {
     desktop.update(cx, |view, cx| view.menu_command(command, window, cx));
     window.render_frame(cx);
 }
 
 fn select_workspace(
-    desktop: &Entity<Desktop>, tab: crate::workspace::WorkspaceTab,
-    window: &mut gpui_kit::Window, cx: &mut gpui_kit::App,
+    desktop: &Entity<Desktop>,
+    tab: crate::workspace::WorkspaceTab,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
 ) {
     use crate::{menus::MenuCommand, workspace::WorkspaceTab};
-    run_menu(desktop, match tab {
-        WorkspaceTab::Overview => MenuCommand::WorkspaceOverview,
-        WorkspaceTab::Structures => MenuCommand::WorkspaceStructures,
-        WorkspaceTab::Dose => MenuCommand::WorkspaceDose,
-        WorkspaceTab::ThreeD => MenuCommand::WorkspaceThreeD,
-        WorkspaceTab::Data => MenuCommand::WorkspaceData,
-    }, window, cx);
+    run_menu(
+        desktop,
+        match tab {
+            WorkspaceTab::Overview => MenuCommand::WorkspaceOverview,
+            WorkspaceTab::Structures => MenuCommand::WorkspaceStructures,
+            WorkspaceTab::Dose => MenuCommand::WorkspaceDose,
+            WorkspaceTab::ThreeD => MenuCommand::WorkspaceThreeD,
+            WorkspaceTab::Data => MenuCommand::WorkspaceData,
+        },
+        window,
+        cx,
+    );
 }
 
 /// 真实数据集加载分段测量（不依赖窗口，release 下运行才有意义）。
@@ -121,75 +130,146 @@ fn trace_text(path: &std::path::Path) -> String {
 
 #[gpui_kit::test]
 fn close_patient_retires_study_and_rejects_every_stale_lane(cx: &mut TestAppContext) {
-    use super::{ProjectionResult, SliceFrame, TaskKind, TaskFailure};
+    use super::{ProjectionResult, SliceFrame, TaskFailure, TaskKind};
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, window, cx| desktop.update(cx, |view, cx| {
-        let data = view.data.clone().unwrap();
-        let mut curves = Vec::new();
-        compute_dvh(&data, &[view.rois[0].id.clone()], 1., &AtomicBool::new(false), |curve| curves.push(curve)).unwrap();
-        view.curves = curves.clone();
-        set_demo_dvh_metadata(view, 1.);
-        view.show_stats(cx);
-        let stats_window = view.stats_window;
-        let geometry = Arc::new(rtview_core::compute_slice(&data, &rtview_core::SliceRequest {
-            orientation: rtview_core::Orientation::Axial, slice_index: view.voxel[2],
-            window_center: view.center, window_width: view.width,
-            visible_rois: vec![], dose_percentages: vec![],
-        }, &AtomicBool::new(false)).unwrap());
-        let frame = Arc::new(SliceFrame {
-            image: Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))])),
-            geometry, key: view.slice_key(0).unwrap(),
-        });
-        view.frames[0] = Some(frame.clone());
-        let old_cache = view.cache.clone();
-        let tickets: Vec<_> = (0..6).map(|lane| view.requests.start(lane)).collect();
-        view.loading = true;
-        view.computing_dvh = true;
-        view.exporting = true;
-        view.selected_roi = Some(view.rois[0].id.clone());
-        view.set_initial_language(crate::lang::Lang::En);
-        let workspace = (view.workspace.tab, view.workspace.layout, view.workspace.sidebar_tab);
-        assert!(view.menu_state().closable);
-        assert!(view.menu_state().cancellable);
-        view.close_patient(window, cx);
-        assert!(view.session.is_none() && view.data.is_none());
-        assert!(view.rois.is_empty() && view.objects.is_empty() && view.curves.is_empty());
-        assert!(view.frames.iter().all(Option::is_none));
-        assert!(view.requested_frames.iter().all(Option::is_none));
-        assert!(view.projected.is_empty() && view.meshes.is_empty() && view.mesh_bounds.is_empty());
-        assert!(view.spatial_focus.is_none() && view.cursor_patient.is_none() && view.selected_roi.is_none());
-        assert!(view.dvh_metadata.is_none() && view.export_snapshot().0.is_none());
-        assert!(!view.loading && !view.computing_dvh && view.exporting);
-        assert_eq!(view.stats_window, stats_window);
-        assert_eq!(view.lang, crate::lang::Lang::En);
-        assert_eq!((view.workspace.tab, view.workspace.layout, view.workspace.sidebar_tab), workspace);
-        assert!(!Arc::ptr_eq(&old_cache, &view.cache));
-        // 模拟忽略取消的旧 worker 继续写其缓存，也不会污染关闭后的缓存。
-        old_cache.lock().unwrap().images.insert(frame.key.clone(), frame.clone(), 4);
-        assert_eq!(view.cache.lock().unwrap().images.used_bytes(), 0);
-        let status = view.status.clone();
-        view.receive(Event::Loaded(tickets[0].clone(), loaded(StudySession::demo(), &AtomicBool::new(false))), cx);
-        for axis in 0..3 {
-            view.receive(Event::Slice(axis, tickets[axis + 1].clone(), Ok(frame.clone()), 0), cx);
-        }
-        view.receive(Event::Projection(tickets[4].clone(), Ok(ProjectionResult {
-            projected: vec![], mesh_bounds: Default::default(), bbox: None,
-        })), cx);
-        view.receive(Event::Curve(tickets[5].clone(), curves.remove(0)), cx);
-        view.receive(Event::DvhDone(tickets[5].clone(), Ok(()), 0), cx);
-        view.receive(Event::TaskFailed(TaskKind::Load, tickets[0].clone(), TaskFailure::Panicked), cx);
-        assert!(view.data.is_none() && view.frames.iter().all(Option::is_none) && view.curves.is_empty());
-        assert_eq!(view.status, status);
-        assert!(!view.menu_state().closable && !view.menu_state().cancellable);
-        assert!(!view.menu_state().fit_all && !view.menu_state().fit_selected);
-        for (lane, ticket) in tickets.iter().enumerate() { assert!(!view.requests.is_current(lane, ticket)); }
-    })).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            let data = view.data.clone().unwrap();
+            let mut curves = Vec::new();
+            compute_dvh(
+                &data,
+                &[view.rois[0].id.clone()],
+                1.,
+                &AtomicBool::new(false),
+                |curve| curves.push(curve),
+            )
+            .unwrap();
+            view.curves = curves.clone();
+            set_demo_dvh_metadata(view, 1.);
+            view.show_stats(cx);
+            let stats_window = view.stats_window;
+            let geometry = Arc::new(
+                rtview_core::compute_slice(
+                    &data,
+                    &rtview_core::SliceRequest {
+                        orientation: rtview_core::Orientation::Axial,
+                        slice_index: view.voxel[2],
+                        window_center: view.center,
+                        window_width: view.width,
+                        visible_rois: vec![],
+                        dose_percentages: vec![],
+                    },
+                    &AtomicBool::new(false),
+                )
+                .unwrap(),
+            );
+            let frame = Arc::new(SliceFrame {
+                image: Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
+                    image::RgbaImage::new(1, 1),
+                )])),
+                geometry,
+                key: view.slice_key(0).unwrap(),
+            });
+            view.frames[0] = Some(frame.clone());
+            let old_cache = view.cache.clone();
+            let tickets: Vec<_> = (0..6).map(|lane| view.requests.start(lane)).collect();
+            view.loading = true;
+            view.computing_dvh = true;
+            view.exporting = true;
+            view.selected_roi = Some(view.rois[0].id.clone());
+            view.set_initial_language(crate::lang::Lang::En);
+            let workspace = (
+                view.workspace.tab,
+                view.workspace.layout,
+                view.workspace.sidebar_tab,
+            );
+            assert!(view.menu_state().closable);
+            assert!(view.menu_state().cancellable);
+            view.close_patient(window, cx);
+            assert!(view.session.is_none() && view.data.is_none());
+            assert!(view.rois.is_empty() && view.objects.is_empty() && view.curves.is_empty());
+            assert!(view.frames.iter().all(Option::is_none));
+            assert!(view.requested_frames.iter().all(Option::is_none));
+            assert!(
+                view.projected.is_empty() && view.meshes.is_empty() && view.mesh_bounds.is_empty()
+            );
+            assert!(
+                view.spatial_focus.is_none()
+                    && view.cursor_patient.is_none()
+                    && view.selected_roi.is_none()
+            );
+            assert!(view.dvh_metadata.is_none() && view.export_snapshot().0.is_none());
+            assert!(!view.loading && !view.computing_dvh && view.exporting);
+            assert_eq!(view.stats_window, stats_window);
+            assert_eq!(view.lang, crate::lang::Lang::En);
+            assert_eq!(
+                (
+                    view.workspace.tab,
+                    view.workspace.layout,
+                    view.workspace.sidebar_tab
+                ),
+                workspace
+            );
+            assert!(!Arc::ptr_eq(&old_cache, &view.cache));
+            // 模拟忽略取消的旧 worker 继续写其缓存，也不会污染关闭后的缓存。
+            old_cache
+                .lock()
+                .unwrap()
+                .images
+                .insert(frame.key.clone(), frame.clone(), 4);
+            assert_eq!(view.cache.lock().unwrap().images.used_bytes(), 0);
+            let status = view.status.clone();
+            view.receive(
+                Event::Loaded(
+                    tickets[0].clone(),
+                    loaded(StudySession::demo(), &AtomicBool::new(false)),
+                ),
+                cx,
+            );
+            for axis in 0..3 {
+                view.receive(
+                    Event::Slice(axis, tickets[axis + 1].clone(), Ok(frame.clone()), 0),
+                    cx,
+                );
+            }
+            view.receive(
+                Event::Projection(
+                    tickets[4].clone(),
+                    Ok(ProjectionResult {
+                        projected: vec![],
+                        mesh_bounds: Default::default(),
+                        bbox: None,
+                    }),
+                ),
+                cx,
+            );
+            view.receive(Event::Curve(tickets[5].clone(), curves.remove(0)), cx);
+            view.receive(Event::DvhDone(tickets[5].clone(), Ok(()), 0), cx);
+            view.receive(
+                Event::TaskFailed(TaskKind::Load, tickets[0].clone(), TaskFailure::Panicked),
+                cx,
+            );
+            assert!(
+                view.data.is_none()
+                    && view.frames.iter().all(Option::is_none)
+                    && view.curves.is_empty()
+            );
+            assert_eq!(view.status, status);
+            assert!(!view.menu_state().closable && !view.menu_state().cancellable);
+            assert!(!view.menu_state().fit_all && !view.menu_state().fit_selected);
+            for (lane, ticket) in tickets.iter().enumerate() {
+                assert!(!view.requests.is_current(lane, ticket));
+            }
+        })
+    })
+    .unwrap();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("demo").is_none());
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -197,28 +277,47 @@ fn native_menu_commands_route_to_main_desktop_from_stats_window(cx: &mut TestApp
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
     cx.update(|cx| crate::menus::install(&desktop, handle, cx));
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| view.show_stats(cx))).unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| view.show_stats(cx))
+    })
+    .unwrap();
     let stats = cx.update(|cx| desktop.read(cx).stats_window.unwrap());
     cx.update_window(stats, |_, window, cx| {
         window.activate_window();
         window.render_frame(cx);
         window.dispatch_action(Box::new(super::View3D), cx);
-    }).unwrap();
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update(|cx| assert_eq!(desktop.read(cx).workspace.layout, Mode::Wireframe));
-    cx.update_window(stats, |_, window, cx| window.dispatch_action(Box::new(super::WorkspaceDose), cx)).unwrap();
+    cx.update_window(stats, |_, window, cx| {
+        window.dispatch_action(Box::new(super::WorkspaceDose), cx)
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update(|cx| {
-        assert_eq!(desktop.read(cx).workspace.tab, crate::workspace::WorkspaceTab::Dose);
+        assert_eq!(
+            desktop.read(cx).workspace.tab,
+            crate::workspace::WorkspaceTab::Dose
+        );
         assert_eq!(desktop.read(cx).workspace.layout, Mode::DoseDvh);
     });
-    cx.update_window(stats, |_, window, cx| window.dispatch_action(Box::new(super::ViewAxial), cx)).unwrap();
+    cx.update_window(stats, |_, window, cx| {
+        window.dispatch_action(Box::new(super::ViewAxial), cx)
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update(|cx| {
-        assert_eq!(desktop.read(cx).workspace.tab, crate::workspace::WorkspaceTab::Dose);
+        assert_eq!(
+            desktop.read(cx).workspace.tab,
+            crate::workspace::WorkspaceTab::Dose
+        );
         assert_eq!(desktop.read(cx).workspace.layout, Mode::AxialFocus);
     });
-    cx.update_window(stats, |_, window, cx| window.dispatch_action(Box::new(super::ClosePatient), cx)).unwrap();
+    cx.update_window(stats, |_, window, cx| {
+        window.dispatch_action(Box::new(super::ClosePatient), cx)
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update(|cx| {
         assert!(desktop.read(cx).data.is_none());
@@ -362,7 +461,12 @@ fn trace_image_cache_hit_commits_new_request_without_queue(cx: &mut TestAppConte
                 center: view.center.to_bits(),
                 width: view.width.to_bits(),
                 levels: view.doses.percentages_key(),
-                visible_rois: view.rois.iter().filter(|roi| roi.visible[0]).map(|roi| roi.id.clone()).collect(),
+                visible_rois: view
+                    .rois
+                    .iter()
+                    .filter(|roi| roi.visible[0])
+                    .map(|roi| roi.id.clone())
+                    .collect(),
             };
             let image = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
                 image::RgbaImage::new(geometry.width as u32, geometry.height as u32),
@@ -659,9 +763,7 @@ fn worker_panic_clears_partial_dvh_and_allows_retry(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn requested_slice_tracks_pending_ready_failure_cancel_and_stale_results(
-    cx: &mut TestAppContext,
-) {
+fn requested_slice_tracks_pending_ready_failure_cancel_and_stale_results(cx: &mut TestAppContext) {
     use super::{ImageKey, SliceStatus};
     use crate::tasks::CpuPool;
     use std::sync::Arc;
@@ -702,7 +804,12 @@ fn requested_slice_tracks_pending_ready_failure_cancel_and_stale_results(
             });
             view.slice_status[0] = SliceStatus::Pending;
             view.receive(
-                Event::Slice(0, failed, Err(rtview_core::CoreError::Load("synthetic".into())), 0),
+                Event::Slice(
+                    0,
+                    failed,
+                    Err(rtview_core::CoreError::Load("synthetic".into())),
+                    0,
+                ),
                 cx,
             );
             assert_eq!(view.slice_status[0], SliceStatus::Failed);
@@ -710,7 +817,12 @@ fn requested_slice_tracks_pending_ready_failure_cancel_and_stale_results(
             let cancelled = view.requests.start(1);
             view.slice_status[0] = SliceStatus::Pending;
             view.receive(
-                Event::Slice(0, cancelled.clone(), Err(rtview_core::CoreError::Cancelled), 0),
+                Event::Slice(
+                    0,
+                    cancelled.clone(),
+                    Err(rtview_core::CoreError::Cancelled),
+                    0,
+                ),
                 cx,
             );
             assert_eq!(view.slice_status[0], SliceStatus::Cancelled);
@@ -729,8 +841,8 @@ fn requested_slice_tracks_pending_ready_failure_cancel_and_stale_results(
 
 #[gpui_kit::test]
 fn rt_selection_round_trip_reuses_frames_but_new_study_clears_cache(cx: &mut TestAppContext) {
-    use crate::tasks::CpuPool;
     use super::SliceStatus;
+    use crate::tasks::CpuPool;
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
@@ -746,10 +858,19 @@ fn rt_selection_round_trip_reuses_frames_but_new_study_clears_cache(cx: &mut Tes
             let old_ticket = view.requests.start(1);
             view.pool.shutdown().recv_blocking().unwrap();
             let original_session = view.session.as_ref().unwrap().clone();
-            let disabled = super::selected_study(&original_session, &rtview_core::RtSelection {
-                dose_uid: Some(String::new()), ..Default::default()
-            }, &AtomicBool::new(false)).unwrap();
-            assert_ne!(disabled.snapshot.content_revision, original.key.data_revision);
+            let disabled = super::selected_study(
+                &original_session,
+                &rtview_core::RtSelection {
+                    dose_uid: Some(String::new()),
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_ne!(
+                disabled.snapshot.content_revision,
+                original.key.data_revision
+            );
             view.invalidate(false);
             let load = view.requests.start(0);
             view.receive(Event::Loaded(load, Ok(disabled)), cx);
@@ -757,16 +878,28 @@ fn rt_selection_round_trip_reuses_frames_but_new_study_clears_cache(cx: &mut Tes
             assert!(view.frames[0].is_none());
             view.receive(Event::Slice(0, old_ticket, Ok(original.clone()), 0), cx);
             assert!(view.frames[0].is_none());
-            let restored = super::selected_study(view.session.as_ref().unwrap(),
-                &rtview_core::RtSelection::default(), &AtomicBool::new(false)).unwrap();
+            let restored = super::selected_study(
+                view.session.as_ref().unwrap(),
+                &rtview_core::RtSelection::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             let load = view.requests.start(0);
             view.receive(Event::Loaded(load, Ok(restored)), cx);
             assert_eq!(view.slice_status[0], SliceStatus::Ready);
             assert!(Arc::ptr_eq(view.frames[0].as_ref().unwrap(), &original));
             view.load_demo(cx);
-            assert!(view.cache.lock().unwrap().images.get(&original.key).is_none());
+            assert!(
+                view.cache
+                    .lock()
+                    .unwrap()
+                    .images
+                    .get(&original.key)
+                    .is_none()
+            );
         });
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -804,7 +937,12 @@ fn trace_paint_follows_accepted_frame_and_cache_hit_not_latest_ticket(cx: &mut T
                 center: view.center.to_bits(),
                 width: view.width.to_bits(),
                 levels: view.doses.percentages_key(),
-                visible_rois: view.rois.iter().filter(|roi| roi.visible[0]).map(|roi| roi.id.clone()).collect(),
+                visible_rois: view
+                    .rois
+                    .iter()
+                    .filter(|roi| roi.visible[0])
+                    .map(|roi| roi.id.clone())
+                    .collect(),
             };
             let image = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
                 image::RgbaImage::new(geometry.width as u32, geometry.height as u32),
@@ -890,7 +1028,10 @@ fn menu_commands_switch_views_and_analysis_roi_visibility(cx: &mut TestAppContex
         desktop.update(cx, |view, cx| {
             let data = view.data.as_ref().unwrap().clone();
             let ids: Vec<_> = view.rois.iter().map(|roi| roi.id.clone()).collect();
-            compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |curve| view.curves.push(curve)).unwrap();
+            compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |curve| {
+                view.curves.push(curve)
+            })
+            .unwrap();
             cx.notify();
         });
         window.render_frame(cx);
@@ -899,7 +1040,12 @@ fn menu_commands_switch_views_and_analysis_roi_visibility(cx: &mut TestAppContex
         assert!(!desktop.read(cx).rois[0].visible[2]);
         window.click("stats-show-all", cx);
         assert!(desktop.read(cx).rois.iter().all(|r| r.visible[2]));
-        window.click("sidebar-dose", cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::ToggleInspector,
+            window,
+            cx,
+        );
         window.click("dose-all", cx);
         assert!(desktop.read(cx).doses.visible.iter().all(|v| !v));
         run_menu(&desktop, crate::menus::MenuCommand::View2D, window, cx);
@@ -909,8 +1055,14 @@ fn menu_commands_switch_views_and_analysis_roi_visibility(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn language_redraw_preserves_data_inputs_caches_export_and_all_request_lanes(cx: &mut TestAppContext) {
-    use crate::{lang::{Lang, Message}, tasks::CpuPool, workspace::WorkspaceTab};
+fn language_redraw_preserves_data_inputs_caches_export_and_all_request_lanes(
+    cx: &mut TestAppContext,
+) {
+    use crate::{
+        lang::{Lang, Message},
+        tasks::CpuPool,
+        workspace::WorkspaceTab,
+    };
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     cx.update(|cx| assert_eq!(desktop.read(cx).lang, Lang::Cn));
@@ -931,7 +1083,10 @@ fn language_redraw_preserves_data_inputs_caches_export_and_all_request_lanes(cx:
             let data = view.data.as_ref().unwrap().clone();
             let session = view.session.as_ref().unwrap().clone();
             let ids: Vec<_> = view.rois.iter().map(|roi| roi.id.clone()).collect();
-            compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |curve| view.curves.push(curve)).unwrap();
+            compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |curve| {
+                view.curves.push(curve)
+            })
+            .unwrap();
             set_demo_dvh_metadata(view, 1.);
             let export = view.export_snapshot().0.unwrap().serialize().unwrap();
             let frame = view.frames[0].clone().unwrap();
@@ -944,12 +1099,21 @@ fn language_redraw_preserves_data_inputs_caches_export_and_all_request_lanes(cx:
                 (cache.images.used_bytes(), cache.geometry.used_bytes())
             };
             view.status = Message::formatted("dvh_done", &["2".into(), "7".into()]);
-            view.roi_search.update(cx, |input, cx| input.set_value("草稿 {ROI}", window, cx));
+            view.roi_search
+                .update(cx, |input, cx| input.set_value("草稿 {ROI}", window, cx));
             view.dose_inputs[0].update(cx, |input, cx| input.set_value("37.5", window, cx));
-            view.center_input.update(cx, |input, cx| input.set_value("42", window, cx));
-            view.step_input.update(cx, |input, cx| input.set_value("0.25", window, cx));
-            let inputs = [view.roi_search.clone(), view.dose_inputs[0].clone(), view.center_input.clone(), view.step_input.clone()];
-            let tickets: [crate::tasks::RequestTicket; 6] = std::array::from_fn(|lane| view.requests.start(lane));
+            view.center_input
+                .update(cx, |input, cx| input.set_value("42", window, cx));
+            view.step_input
+                .update(cx, |input, cx| input.set_value("0.25", window, cx));
+            let inputs = [
+                view.roi_search.clone(),
+                view.dose_inputs[0].clone(),
+                view.center_input.clone(),
+                view.step_input.clone(),
+            ];
+            let tickets: [crate::tasks::RequestTicket; 6] =
+                std::array::from_fn(|lane| view.requests.start(lane));
             for lang in [Lang::En, Lang::Cn, Lang::En] {
                 view.set_language(lang, cx);
                 assert!(Arc::ptr_eq(view.data.as_ref().unwrap(), &data));
@@ -959,46 +1123,88 @@ fn language_redraw_preserves_data_inputs_caches_export_and_all_request_lanes(cx:
                 assert_eq!(view.curves, curves);
                 assert_eq!(view.curve_stats(0).unwrap().volume, stats.volume);
                 assert_eq!(session.lock().unwrap().store().cache_stats(), store_stats);
-                for (lane, ticket) in tickets.iter().enumerate() { assert!(view.requests.is_current(lane, ticket)); }
+                for (lane, ticket) in tickets.iter().enumerate() {
+                    assert!(view.requests.is_current(lane, ticket));
+                }
                 let cache = view.cache.lock().unwrap();
-                assert_eq!((cache.images.used_bytes(), cache.geometry.used_bytes()), bytes);
+                assert_eq!(
+                    (cache.images.used_bytes(), cache.geometry.used_bytes()),
+                    bytes
+                );
                 drop(cache);
                 let current = view.export_snapshot().0.unwrap().serialize().unwrap();
                 assert_eq!(current.csv, export.csv);
                 assert_eq!(current.metadata, export.metadata);
-                assert_eq!([view.roi_search.clone(), view.dose_inputs[0].clone(), view.center_input.clone(), view.step_input.clone()], inputs);
+                assert_eq!(
+                    [
+                        view.roi_search.clone(),
+                        view.dose_inputs[0].clone(),
+                        view.center_input.clone(),
+                        view.step_input.clone()
+                    ],
+                    inputs
+                );
                 assert_eq!(view.status.render(Lang::En), "DVH complete · 2 ROIs · 7 ms");
             }
             for (input, expected) in inputs.iter().zip(["草稿 {ROI}", "37.5", "42", "0.25"]) {
                 assert_eq!(input.read(cx).value().as_str(), expected);
             }
-            view.roi_search.update(cx, |input, cx| input.set_value("", window, cx));
+            view.roi_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
             view.roi_explorer.query.clear();
         });
         // 两种语言都实际构建所有工作区；控件身份与原回调保持不变。
         for lang in [Lang::En, Lang::Cn] {
             desktop.update(cx, |view, cx| view.set_language(lang, cx));
-            for (tab, _, _) in WorkspaceTab::ALL { select_workspace(&desktop, tab, window, cx); }
-            run_menu(&desktop, crate::menus::MenuCommand::WorkspaceOverview, window, cx);
+            for (tab, _, _) in WorkspaceTab::ALL {
+                select_workspace(&desktop, tab, window, cx);
+            }
+            run_menu(
+                &desktop,
+                crate::menus::MenuCommand::WorkspaceOverview,
+                window,
+                cx,
+            );
             window.click("sidebar-display", cx);
             assert!(window.find("patient-info").visible());
-            window.click("sidebar-dose", cx);
+            run_menu(
+                &desktop,
+                crate::menus::MenuCommand::ToggleInspector,
+                window,
+                cx,
+            );
+            window.click("module-toggle-isodose", cx);
+            run_menu(
+                &desktop,
+                crate::menus::MenuCommand::ToggleInspector,
+                window,
+                cx,
+            );
             window.click("sidebar-display", cx);
-            window.scroll("workspace-toolbar", gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(-3000.), px(0.))), cx);
+            window.scroll(
+                "workspace-toolbar",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(-3000.), px(0.))),
+                cx,
+            );
             window.click("Head", cx);
             assert_eq!(desktop.read(cx).center, 40.);
             assert_eq!(desktop.read(cx).width, 80.);
         }
         desktop.update(cx, |view, cx| view.show_stats(cx));
-    }).unwrap();
+    })
+    .unwrap();
     let stats = cx.update(|cx| desktop.read(cx).stats_window.unwrap());
     for lang in [crate::lang::Lang::En, crate::lang::Lang::Cn] {
-        cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| view.set_language(lang, cx))).unwrap();
+        cx.update_window(handle, |_, _, cx| {
+            desktop.update(cx, |view, cx| view.set_language(lang, cx))
+        })
+        .unwrap();
         cx.update_window(stats, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find("stats-export").visible());
             assert_eq!(cx.windows().len(), 2);
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(cx.update(|cx| desktop.read(cx).stats_window), Some(stats));
     }
 }
@@ -1041,12 +1247,8 @@ fn sidebar_tabs_preserve_inputs_data_caches_and_all_request_lanes(cx: &mut TestA
         for (tab, id, _) in SidebarTab::ALL {
             window.click(id, cx);
             assert_eq!(desktop.read(cx).workspace.sidebar_tab, tab);
-            for (page, view_id) in [
-                (SidebarTab::DisplaySet, "sidebar-display-view"),
-                (SidebarTab::DoseLevels, "sidebar-dose-view"),
-            ] {
-                assert_eq!(window.try_find(view_id).is_some(), page == tab);
-            }
+            assert_eq!(window.try_find("sidebar-display-view").is_some(), tab == SidebarTab::DisplaySet);
+            assert!(window.try_find("sidebar-dose-view").is_none());
             for removed_id in ["sidebar-patient", "sidebar-roi", "sidebar-patient-view", "sidebar-roi-view"] {
                 assert!(window.try_find(removed_id).is_none());
             }
@@ -1072,10 +1274,10 @@ fn sidebar_tabs_preserve_inputs_data_caches_and_all_request_lanes(cx: &mut TestA
         }
         window.click("sidebar-close", cx);
         run_menu(&desktop, crate::menus::MenuCommand::ToggleSidebar, window, cx);
-        assert_eq!(desktop.read(cx).workspace.sidebar_tab, SidebarTab::DoseLevels);
-        assert!(window.find("dose-all").visible());
+        assert_eq!(desktop.read(cx).workspace.sidebar_tab, SidebarTab::DisplaySet);
+        assert!(window.try_find("dose-all").is_none());
         run_menu(&desktop, crate::menus::MenuCommand::WorkspaceStructures, window, cx);
-        assert_eq!(desktop.read(cx).workspace.sidebar_tab, SidebarTab::DoseLevels);
+        assert_eq!(desktop.read(cx).workspace.sidebar_tab, SidebarTab::DisplaySet);
         assert!(window.try_find("dose-all").is_none());
         window.click("sidebar-display", cx);
         assert_eq!(desktop.read(cx).workspace.sidebar_tab, SidebarTab::DisplaySet);
@@ -1084,12 +1286,28 @@ fn sidebar_tabs_preserve_inputs_data_caches_and_all_request_lanes(cx: &mut TestA
 
 #[gpui_kit::test]
 fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut TestAppContext) {
-    use crate::{tasks::CpuPool, workspace::{WorkspaceTab, ViewerLayout}};
+    use crate::{
+        tasks::CpuPool,
+        workspace::{ViewerLayout, WorkspaceTab},
+    };
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
     cx.update_window(handle, |_, window, cx| {
-        let (data, session, frame, curves, series, stats, ticket, image_bytes, geometry_bytes, voxel, center, width) = desktop.update(cx, |view, cx| {
+        let (
+            data,
+            session,
+            frame,
+            curves,
+            series,
+            stats,
+            ticket,
+            image_bytes,
+            geometry_bytes,
+            voxel,
+            center,
+            width,
+        ) = desktop.update(cx, |view, cx| {
             view.pool = CpuPool::new(7, 1);
             let (tx, rx) = async_channel::bounded(8);
             view.tx = tx;
@@ -1099,13 +1317,33 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
             view.pool.shutdown().recv_blocking().unwrap();
             let data = view.data.as_ref().unwrap().clone();
             let ids: Vec<_> = view.rois.iter().map(|roi| roi.id.clone()).collect();
-            compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |curve| view.curves.push(curve)).unwrap();
+            compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |curve| {
+                view.curves.push(curve)
+            })
+            .unwrap();
             let series = view.plot_series().0;
             let ticket = view.requests.start(5);
             let cache = view.cache.lock().unwrap();
-            (data, view.session.as_ref().unwrap().clone(), view.frames[0].clone().unwrap(),
-                view.curves.clone(), series, view.session.as_ref().unwrap().lock().unwrap().store().cache_stats(), ticket,
-                cache.images.used_bytes(), cache.geometry.used_bytes(), view.voxel, view.center, view.width)
+            (
+                data,
+                view.session.as_ref().unwrap().clone(),
+                view.frames[0].clone().unwrap(),
+                view.curves.clone(),
+                series,
+                view.session
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .store()
+                    .cache_stats(),
+                ticket,
+                cache.images.used_bytes(),
+                cache.geometry.used_bytes(),
+                view.voxel,
+                view.center,
+                view.width,
+            )
         });
         window.render_frame(cx);
         run_menu(&desktop, crate::menus::MenuCommand::ViewAxial, window, cx);
@@ -1121,20 +1359,49 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
                 assert_eq!(view.curves, curves);
                 assert!(Arc::ptr_eq(&view.plot_series().0, &series));
                 assert!(view.requests.is_current(5, &ticket));
-                assert_eq!(view.session.as_ref().unwrap().lock().unwrap().store().cache_stats(), stats);
+                assert_eq!(
+                    view.session
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .store()
+                        .cache_stats(),
+                    stats
+                );
                 let cache = view.cache.lock().unwrap();
-                assert_eq!((cache.images.used_bytes(), cache.geometry.used_bytes()), (image_bytes, geometry_bytes));
-                assert_eq!((view.voxel, view.center, view.width), (voxel, center, width));
+                assert_eq!(
+                    (cache.images.used_bytes(), cache.geometry.used_bytes()),
+                    (image_bytes, geometry_bytes)
+                );
+                assert_eq!(
+                    (view.voxel, view.center, view.width),
+                    (voxel, center, width)
+                );
             });
         }
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceDose, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceDose,
+            window,
+            cx,
+        );
         assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::DoseDvh);
         assert!(desktop.read(cx).workspace.shows_dvh());
-        assert_eq!(desktop.read(cx).workspace.dose_orientation, crate::workspace::DoseOrientation::Vertical);
-        run_menu(&desktop, crate::menus::MenuCommand::DoseHorizontal, window, cx);
+        assert_eq!(
+            desktop.read(cx).workspace.dose_orientation,
+            crate::workspace::DoseOrientation::Vertical
+        );
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::DoseHorizontal,
+            window,
+            cx,
+        );
         // 明确测试单曲线分面的放大；窄区页签仅改 fallback，不能假设宽区也不恢复统计。
         desktop.update(cx, |view, cx| {
-            view.workspace.set_analysis_mode(crate::workspace::AnalysisMode::Curves);
+            view.workspace
+                .set_analysis_mode(crate::workspace::AnalysisMode::Curves);
             cx.notify();
         });
         window.render_frame(cx);
@@ -1143,12 +1410,14 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         assert!(image_bounds[2] > 0. && image_bounds[3] > 0.);
         assert!(plot_bounds[2] > 1. && plot_bounds[3] > 1.);
         assert!(image_bounds[0] + image_bounds[2] <= plot_bounds[0]);
-        assert!(window.find("compute").visible());
+        // dvh_panel 无独立"计算"按钮（曲线勾选即自动计算），断言实际存在的统计按钮。
         assert!(window.find("statistics").visible());
         let sizes = desktop.read(cx).dose_split.read(cx).sizes().clone();
         assert_eq!(sizes.len(), 2);
-        let from = gpui_kit::point(px(image_bounds[0] + image_bounds[2]),
-            px(image_bounds[1] + image_bounds[3] * 0.5));
+        let from = gpui_kit::point(
+            px(image_bounds[0] + image_bounds[2]),
+            px(image_bounds[1] + image_bounds[3] * 0.5),
+        );
         window.drag(from, gpui_kit::point(from.x + px(70.), from.y), cx);
         window.render_frame(cx);
         let resized = desktop.read(cx).dose_split.read(cx).sizes().clone();
@@ -1156,7 +1425,10 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         assert!(resized[1] < sizes[1]);
         assert!(desktop.read(cx).requests.is_current(5, &ticket));
         window.double_click("dvh-title", cx);
-        assert_eq!(desktop.read(cx).workspace.maximized, Some(super::FocusedViewer::Dvh));
+        assert_eq!(
+            desktop.read(cx).workspace.maximized,
+            Some(super::FocusedViewer::Dvh)
+        );
         assert!(desktop.read(cx).workspace.shows_dvh());
         assert!(window.try_find(("image-title", 0_usize)).is_none());
         assert!(desktop.read(cx).plot_bounds[2] > plot_bounds[2]);
@@ -1165,40 +1437,93 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         window.render_frame(cx);
         assert_eq!(desktop.read(cx).dose_split.read(cx).sizes(), &resized);
         window.double_click(("image-title", 0_usize), cx);
-        assert_eq!(desktop.read(cx).workspace.maximized, Some(super::FocusedViewer::Image(0)));
+        assert_eq!(
+            desktop.read(cx).workspace.maximized,
+            Some(super::FocusedViewer::Image(0))
+        );
         assert!(!desktop.read(cx).workspace.shows_dvh());
         assert_eq!(desktop.read(cx).voxel, voxel);
-        run_menu(&desktop, crate::menus::MenuCommand::RestoreLayout, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::RestoreLayout,
+            window,
+            cx,
+        );
         assert!(desktop.read(cx).workspace.maximized.is_none());
         window.render_frame(cx);
         assert_eq!(desktop.read(cx).dose_split.read(cx).sizes(), &resized);
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceOverview, window, cx);
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceDose, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceOverview,
+            window,
+            cx,
+        );
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceDose,
+            window,
+            cx,
+        );
         window.render_frame(cx);
         assert_eq!(desktop.read(cx).dose_split.read(cx).sizes(), &resized);
         run_menu(&desktop, crate::menus::MenuCommand::ResetLayout, window, cx);
         window.render_frame(cx);
         let reset = desktop.read(cx).dose_split.read(cx).sizes();
         assert!((f32::from(reset[0]) - f32::from(reset[1])).abs() < 2.);
-        run_menu(&desktop, crate::menus::MenuCommand::ToggleInspector, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::ToggleInspector,
+            window,
+            cx,
+        );
         assert!(desktop.read(cx).workspace.inspector_open);
         assert!(window.find("inspector-close").visible());
         window.render_frame(cx);
         assert!(desktop.read(cx).views[0].bounds[2] > 0.);
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceData, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceData,
+            window,
+            cx,
+        );
         assert!(desktop.read(cx).workspace.inspector_open);
         window.click("inspector-close", cx);
         assert!(!desktop.read(cx).workspace.inspector_open);
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceDose, window, cx);
-        run_menu(&desktop, crate::menus::MenuCommand::ToggleSidebar, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceDose,
+            window,
+            cx,
+        );
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::ToggleSidebar,
+            window,
+            cx,
+        );
         assert!(!desktop.read(cx).workspace.sidebar_open);
         window.render_frame(cx);
         assert!(desktop.read(cx).views[0].bounds[2] > image_bounds[2]);
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceOverview, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceOverview,
+            window,
+            cx,
+        );
         assert!(!desktop.read(cx).workspace.sidebar_open);
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceDose, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceDose,
+            window,
+            cx,
+        );
         assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::DoseDvh);
-        run_menu(&desktop, crate::menus::MenuCommand::ToggleSidebar, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::ToggleSidebar,
+            window,
+            cx,
+        );
         assert!(desktop.read(cx).workspace.sidebar_open);
         run_menu(&desktop, crate::menus::MenuCommand::ViewDvh, window, cx);
         assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::Dvh);
@@ -1209,18 +1534,40 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
             assert_eq!(view.curves, curves);
             assert!(Arc::ptr_eq(&view.plot_series().0, &series));
             assert!(view.requests.is_current(5, &ticket));
-            assert_eq!(view.session.as_ref().unwrap().lock().unwrap().store().cache_stats(), stats);
+            assert_eq!(
+                view.session
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .store()
+                    .cache_stats(),
+                stats
+            );
             let cache = view.cache.lock().unwrap();
-            assert_eq!((cache.images.used_bytes(), cache.geometry.used_bytes()), (image_bytes, geometry_bytes));
+            assert_eq!(
+                (cache.images.used_bytes(), cache.geometry.used_bytes()),
+                (image_bytes, geometry_bytes)
+            );
         });
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceData, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceData,
+            window,
+            cx,
+        );
         run_menu(&desktop, crate::menus::MenuCommand::ResetLayout, window, cx);
         assert_eq!(desktop.read(cx).workspace.tab, WorkspaceTab::Data);
         run_menu(&desktop, crate::menus::MenuCommand::View3D, window, cx);
         assert_eq!(desktop.read(cx).workspace.tab, WorkspaceTab::ThreeD);
         assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::Wireframe);
         assert!(desktop.read(cx).requests.is_current(5, &ticket));
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceOverview, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceOverview,
+            window,
+            cx,
+        );
         assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::AxialFocus);
         run_menu(&desktop, crate::menus::MenuCommand::ResetLayout, window, cx);
         assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::Image);
@@ -1237,22 +1584,145 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         assert!(desktop.read(cx).quad_rows.read(cx).sizes()[0] > quad_heights[0]);
         run_menu(&desktop, crate::menus::MenuCommand::ResetLayout, window, cx);
         window.double_click(("image-title", 1_usize), cx);
-        assert_eq!(desktop.read(cx).workspace.maximized, Some(super::FocusedViewer::Image(1)));
+        assert_eq!(
+            desktop.read(cx).workspace.maximized,
+            Some(super::FocusedViewer::Image(1))
+        );
         assert!(window.try_find(("image-title", 0_usize)).is_none());
         window.double_click(("image-title", 1_usize), cx);
         assert!(desktop.read(cx).workspace.maximized.is_none());
         let selected = desktop.read(cx).selected_roi.clone();
         window.double_click("wire-title", cx);
-        assert_eq!(desktop.read(cx).workspace.maximized, Some(super::FocusedViewer::Wireframe));
+        assert_eq!(
+            desktop.read(cx).workspace.maximized,
+            Some(super::FocusedViewer::Wireframe)
+        );
         assert_eq!(desktop.read(cx).selected_roi, selected);
         window.double_click("wire-title", cx);
         assert!(desktop.read(cx).workspace.maximized.is_none());
         window.double_click(("image-title", 2_usize), cx);
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceData, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceData,
+            window,
+            cx,
+        );
         assert!(desktop.read(cx).workspace.maximized.is_none());
         assert!(desktop.read(cx).requests.is_current(5, &ticket));
         assert_eq!(desktop.read(cx).voxel, voxel);
-    }).unwrap();
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn panel_edges_and_shortcut_bindings_restore_collapsed_panels(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup(cx);
+    cx.update(|cx| {
+        cx.bind_keys([
+            gpui_kit::KeyBinding::new("cmd-b", super::ToggleSidebar, Some("rtview")),
+            gpui_kit::KeyBinding::new("cmd-i", super::ToggleInspector, Some("rtview")),
+        ])
+    });
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, window, cx| {
+        // 收起侧栏后出现可点击的折叠条，点击恢复且折叠条消失。
+        window.click("sidebar-close", cx);
+        window.render_frame(cx);
+        assert!(!desktop.read(cx).workspace.sidebar_open);
+        assert!(window.find("sidebar-edge").visible());
+        window.click("sidebar-edge", cx);
+        window.render_frame(cx);
+        assert!(desktop.read(cx).workspace.sidebar_open);
+        assert!(window.try_find("sidebar-edge").is_none());
+
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::ToggleInspector,
+            window,
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(desktop.read(cx).workspace.inspector_open);
+        window.click("inspector-close", cx);
+        window.render_frame(cx);
+        assert!(!desktop.read(cx).workspace.inspector_open);
+        assert!(window.find("inspector-edge").visible());
+
+        // 快捷键与菜单等效：cmd-i 重新打开检查器，cmd-b 收起侧栏。
+        window.press("cmd-i", cx);
+        assert!(desktop.read(cx).workspace.inspector_open);
+        window.press("cmd-b", cx);
+        assert!(!desktop.read(cx).workspace.sidebar_open);
+        window.click("sidebar-edge", cx);
+        window.render_frame(cx);
+        assert!(desktop.read(cx).workspace.sidebar_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn tree_keyboard_navigation_and_object_detail(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup(cx);
+    cx.update(|cx| {
+        cx.bind_keys([
+            gpui_kit::KeyBinding::new("up", super::TreeUp, Some("rtview-tree")),
+            gpui_kit::KeyBinding::new("down", super::TreeDown, Some("rtview-tree")),
+            gpui_kit::KeyBinding::new("left", super::TreeLeft, Some("rtview-tree")),
+            gpui_kit::KeyBinding::new("right", super::TreeRight, Some("rtview-tree")),
+            gpui_kit::KeyBinding::new("enter", super::TreeSelect, Some("rtview-tree")),
+            gpui_kit::KeyBinding::new("delete", super::TreeClear, Some("rtview-tree")),
+        ])
+    });
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, window, cx| {
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceData,
+            window,
+            cx,
+        );
+        // 点击根节点标签：树获得焦点并记录焦点 key。
+        window.click("data-label-ct", cx);
+        window.render_frame(cx);
+        assert_eq!(desktop.read(cx).tree_focus.as_deref(), Some("ct"));
+        // 右键逐级下降：ct → RTSTRUCT → RTPLAN → RTDOSE（demo 引用链）。
+        window.press("right", cx);
+        assert_eq!(
+            desktop.read(cx).tree_focus.as_deref(),
+            Some("RTSTRUCT:demo.struct")
+        );
+        window.press("right", cx);
+        assert_eq!(
+            desktop.read(cx).tree_focus.as_deref(),
+            Some("RTPLAN:demo.plan")
+        );
+        window.press("right", cx);
+        assert_eq!(
+            desktop.read(cx).tree_focus.as_deref(),
+            Some("RTDOSE:demo.dose")
+        );
+        // 左键：RTDOSE 无子级，回到父级 RTPLAN。
+        window.press("left", cx);
+        assert_eq!(
+            desktop.read(cx).tree_focus.as_deref(),
+            Some("RTPLAN:demo.plan")
+        );
+        // Up/Down：RTPLAN 是 RTSTRUCT 唯一子级，同层步进保持原位。
+        window.press("down", cx);
+        assert_eq!(
+            desktop.read(cx).tree_focus.as_deref(),
+            Some("RTPLAN:demo.plan")
+        );
+        // Enter 打开对象详情（计划事实 + Beam 表）；Delete 清除选择。
+        window.press("enter", cx);
+        assert_eq!(desktop.read(cx).tree_detail, Some(1));
+        window.render_frame(cx);
+        assert!(window.find("object-detail").visible());
+        window.press("delete", cx);
+        assert!(desktop.read(cx).tree_focus.is_none());
+        assert!(desktop.read(cx).selected_roi.is_none());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -1260,33 +1730,64 @@ fn workspace_context_and_responsive_layout_matrix(cx: &mut TestAppContext) {
     use crate::{tasks::CpuPool, workspace::CompactPanel};
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
-    cx.update(|cx| cx.bind_keys([gpui_kit::KeyBinding::new("cmd-3", super::ViewDvh, Some("rtview"))]));
+    cx.update(|cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "cmd-3",
+            super::ViewDvh,
+            Some("rtview"),
+        )])
+    });
     inject_demo(handle, &desktop, cx);
-    let (data, frame, ticket, stats, curves) = cx.update_window(handle, |_, _, cx| {
-        desktop.update(cx, |view, cx| {
-            view.pool = CpuPool::new(7, 1);
-            let (tx, rx) = async_channel::bounded(8);
-            view.tx = tx;
-            view.request_slice(0);
-            view.receive(rx.recv_blocking().unwrap(), cx);
-            view.pool.shutdown().recv_blocking().unwrap();
-            let data = view.data.as_ref().unwrap().clone();
-            let ids: Vec<_> = view.rois.iter().map(|roi| roi.id.clone()).collect();
-            compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |c| view.curves.push(c)).unwrap();
-            // 宽屏显式选择左右；窄屏仍回退上下，返回宽屏保留横向比例。
-            view.workspace.set_dose_orientation(crate::workspace::DoseOrientation::Horizontal);
-            (data, view.frames[0].clone().unwrap(), view.requests.start(5),
-                view.session.as_ref().unwrap().lock().unwrap().store().cache_stats(), view.curves.clone())
+    let (data, frame, ticket, stats, curves) = cx
+        .update_window(handle, |_, _, cx| {
+            desktop.update(cx, |view, cx| {
+                view.pool = CpuPool::new(7, 1);
+                let (tx, rx) = async_channel::bounded(8);
+                view.tx = tx;
+                view.request_slice(0);
+                view.receive(rx.recv_blocking().unwrap(), cx);
+                view.pool.shutdown().recv_blocking().unwrap();
+                let data = view.data.as_ref().unwrap().clone();
+                let ids: Vec<_> = view.rois.iter().map(|roi| roi.id.clone()).collect();
+                compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |c| {
+                    view.curves.push(c)
+                })
+                .unwrap();
+                // 宽屏显式选择左右；窄屏仍回退上下，返回宽屏保留横向比例。
+                view.workspace
+                    .set_dose_orientation(crate::workspace::DoseOrientation::Horizontal);
+                (
+                    data,
+                    view.frames[0].clone().unwrap(),
+                    view.requests.start(5),
+                    view.session
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .store()
+                        .cache_stats(),
+                    view.curves.clone(),
+                )
+            })
         })
-    }).unwrap();
+        .unwrap();
     for scale in [1., 2.] {
         cx.simulate_window_scale_factor_change(handle, scale);
         for (width, height) in [(1440., 900.), (1024., 768.), (800., 600.)] {
             cx.simulate_window_resize(handle, size(px(width), px(height)));
             cx.update_window(handle, |_, window, cx| {
-                desktop.update(cx, |view, cx| { view.workspace.compact_panel = None; cx.notify(); });
+                desktop.update(cx, |view, cx| {
+                    view.workspace.compact_panel = None;
+                    cx.notify();
+                });
                 window.render_frame(cx);
-                run_menu(&desktop, crate::menus::MenuCommand::WorkspaceDose, window, cx);
+                run_menu(
+                    &desktop,
+                    crate::menus::MenuCommand::WorkspaceDose,
+                    window,
+                    cx,
+                );
                 window.render_frame(cx);
                 window.render_frame(cx);
                 for id in ["sidebar-toggle", "inspector-toggle", "layout-dose-dvh"] {
@@ -1297,32 +1798,78 @@ fn workspace_context_and_responsive_layout_matrix(cx: &mut TestAppContext) {
                 assert_eq!(desktop.read(cx).menu_state().compact, width < 1180.);
                 if width < 1180. {
                     let orientation = desktop.read(cx).workspace.dose_orientation;
-                    run_menu(&desktop, crate::menus::MenuCommand::DoseHorizontal, window, cx);
+                    run_menu(
+                        &desktop,
+                        crate::menus::MenuCommand::DoseHorizontal,
+                        window,
+                        cx,
+                    );
                     assert_eq!(desktop.read(cx).workspace.dose_orientation, orientation);
                 }
                 let image = desktop.read(cx).views[0].bounds;
                 let plot = desktop.read(cx).plot_bounds;
-                assert!(image[2] > 100. && image[3] > 20., "{width}/{height}/{scale}: {image:?}");
-                assert!(plot[2] > 1. && plot[3] > 1., "{width}/{height}/{scale}: plot={plot:?}, image={image:?}, stack={:?}", desktop.read(cx).dose_stack.read(cx).sizes());
+                assert!(
+                    image[2] > 100. && image[3] > 20.,
+                    "{width}/{height}/{scale}: {image:?}"
+                );
+                assert!(
+                    plot[2] > 1. && plot[3] > 1.,
+                    "{width}/{height}/{scale}: plot={plot:?}, image={image:?}, stack={:?}",
+                    desktop.read(cx).dose_stack.read(cx).sizes()
+                );
                 assert!(image[0] >= 0. && image[0] + image[2] <= width + 1.);
                 assert!(plot[0] + plot[2] <= width + 1. && plot[1] + plot[3] <= height + 1.);
                 if width < 1180. {
                     assert!(image[1] + image[3] <= plot[1]);
-                    run_menu(&desktop, crate::menus::MenuCommand::ToggleSidebar, window, cx);
-                    assert_eq!(desktop.read(cx).workspace.compact_panel, Some(CompactPanel::Sidebar));
+                    run_menu(
+                        &desktop,
+                        crate::menus::MenuCommand::ToggleSidebar,
+                        window,
+                        cx,
+                    );
+                    assert_eq!(
+                        desktop.read(cx).workspace.compact_panel,
+                        Some(CompactPanel::Sidebar)
+                    );
                     assert!(window.try_find("rt-select-RTDOSE").is_some());
                     assert!(window.try_find("rt-select-RTSTRUCT").is_some());
-                    window.click("sidebar-dose", cx);
+                    run_menu(
+                        &desktop,
+                        crate::menus::MenuCommand::ToggleInspector,
+                        window,
+                        cx,
+                    );
+                    assert_eq!(
+                        desktop.read(cx).workspace.compact_panel,
+                        Some(CompactPanel::Inspector)
+                    );
                     assert!(window.find("dose-all").visible());
                     assert!(window.try_find("rt-select-RTDOSE").is_none());
-                    window.click("sidebar-display", cx);
+                    run_menu(
+                        &desktop,
+                        crate::menus::MenuCommand::ToggleSidebar,
+                        window,
+                        cx,
+                    );
+                    assert_eq!(
+                        desktop.read(cx).workspace.compact_panel,
+                        Some(CompactPanel::Sidebar)
+                    );
                     window.click("sidebar-close", cx);
                     window.press("cmd-3", cx);
                     assert_eq!(desktop.read(cx).workspace.layout, Mode::Dvh);
                     assert!(desktop.read(cx).requests.is_current(5, &ticket));
                     run_menu(&desktop, crate::menus::MenuCommand::ViewDoseDvh, window, cx);
-                    run_menu(&desktop, crate::menus::MenuCommand::ToggleInspector, window, cx);
-                    assert_eq!(desktop.read(cx).workspace.compact_panel, Some(CompactPanel::Inspector));
+                    run_menu(
+                        &desktop,
+                        crate::menus::MenuCommand::ToggleInspector,
+                        window,
+                        cx,
+                    );
+                    assert_eq!(
+                        desktop.read(cx).workspace.compact_panel,
+                        Some(CompactPanel::Inspector)
+                    );
                     assert!(window.find("inspector-close").visible());
                     window.click("inspector-close", cx);
                     assert!(desktop.read(cx).workspace.compact_panel.is_none());
@@ -1331,12 +1878,17 @@ fn workspace_context_and_responsive_layout_matrix(cx: &mut TestAppContext) {
                     assert!(image[0] + image[2] <= plot[0]);
                     assert!(window.try_find("rt-select-RTDOSE").is_some());
                     assert!(window.try_find("rt-select-RTSTRUCT").is_some());
-                    window.click("sidebar-dose", cx);
-                    assert!(window.find("dose-all").visible());
-                    assert!(window.try_find("rt-select-RTDOSE").is_none());
-                    window.click("sidebar-display", cx);
+                    // 检查器关闭时记录分割比例，关闭后应恢复。
                     let widths = desktop.read(cx).dose_split.read(cx).sizes().clone();
-                    run_menu(&desktop, crate::menus::MenuCommand::ToggleInspector, window, cx);
+                    run_menu(
+                        &desktop,
+                        crate::menus::MenuCommand::ToggleInspector,
+                        window,
+                        cx,
+                    );
+                    window.render_frame(cx);
+                    assert!(window.find("dose-all").visible());
+                    // dose-all 与 inspector-close 同在模块面板内，无需再次切换即可读取其边界。
                     window.render_frame(cx);
                     let image = desktop.read(cx).views[0].bounds;
                     let plot = desktop.read(cx).plot_bounds;
@@ -1349,30 +1901,70 @@ fn workspace_context_and_responsive_layout_matrix(cx: &mut TestAppContext) {
                     let restored = desktop.read(cx).dose_split.read(cx).sizes();
                     assert!((f32::from(restored[0]) - f32::from(widths[0])).abs() < 2.);
                 }
-                run_menu(&desktop, crate::menus::MenuCommand::WorkspaceStructures, window, cx);
-                if width < 1180. { run_menu(&desktop, crate::menus::MenuCommand::ToggleSidebar, window, cx); }
+                run_menu(
+                    &desktop,
+                    crate::menus::MenuCommand::WorkspaceStructures,
+                    window,
+                    cx,
+                );
+                if width < 1180. {
+                    run_menu(
+                        &desktop,
+                        crate::menus::MenuCommand::ToggleSidebar,
+                        window,
+                        cx,
+                    );
+                }
                 if !window.find("roi-0-0").visible() {
-                    window.scroll("sidebar", gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-260.))), cx);
+                    window.scroll(
+                        "sidebar",
+                        gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-260.))),
+                        cx,
+                    );
                 }
                 assert!(window.find("roi-0-0").visible());
                 assert!(window.try_find("dose-all").is_none());
                 assert!(window.try_find("rt-select-RTPLAN").is_some());
-                window.click("sidebar-dose", cx);
-                assert!(window.find("sidebar-dose-view").visible());
+                assert!(window.try_find("sidebar-dose-view").is_none());
                 assert!(window.try_find("dose-all").is_none());
                 window.click("sidebar-display", cx);
                 assert!(window.find("sidebar-display-view").visible());
                 assert!(window.try_find("patient-info").is_some());
                 assert!(window.try_find("roi-0-0").is_some());
-                run_menu(&desktop, crate::menus::MenuCommand::WorkspaceData, window, cx);
-                if width < 1180. { run_menu(&desktop, crate::menus::MenuCommand::ToggleSidebar, window, cx); }
-                for id in ["patient-info", "patient-ct", "patient-rs", "patient-plan", "patient-dose",
-                    "rt-select-RTSTRUCT", "rt-select-RTPLAN", "rt-select-RTDOSE"] {
+                run_menu(
+                    &desktop,
+                    crate::menus::MenuCommand::WorkspaceData,
+                    window,
+                    cx,
+                );
+                if width < 1180. {
+                    run_menu(
+                        &desktop,
+                        crate::menus::MenuCommand::ToggleSidebar,
+                        window,
+                        cx,
+                    );
+                }
+                for id in [
+                    "patient-info",
+                    "patient-ct",
+                    "patient-rs",
+                    "patient-plan",
+                    "patient-dose",
+                    "rt-select-RTSTRUCT",
+                    "rt-select-RTPLAN",
+                    "rt-select-RTDOSE",
+                ] {
                     assert!(window.try_find(id).is_some());
                 }
                 assert!(window.try_find("roi-0-0").is_none());
                 assert!(window.try_find("dose-all").is_none());
-                run_menu(&desktop, crate::menus::MenuCommand::WorkspaceOverview, window, cx);
+                run_menu(
+                    &desktop,
+                    crate::menus::MenuCommand::WorkspaceOverview,
+                    window,
+                    cx,
+                );
                 window.render_frame(cx);
                 for axis in 0..3 {
                     let bounds = desktop.read(cx).views[axis].bounds;
@@ -1384,12 +1976,27 @@ fn workspace_context_and_responsive_layout_matrix(cx: &mut TestAppContext) {
                 assert!(Arc::ptr_eq(view.frames[0].as_ref().unwrap(), &frame));
                 assert_eq!(view.curves, curves);
                 assert!(view.requests.is_current(5, &ticket));
-                assert_eq!(view.session.as_ref().unwrap().lock().unwrap().store().cache_stats(), stats);
-            }).unwrap();
+                assert_eq!(
+                    view.session
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .store()
+                        .cache_stats(),
+                    stats
+                );
+            })
+            .unwrap();
         }
         cx.simulate_window_resize(handle, size(px(1440.), px(900.)));
         cx.update_window(handle, |_, window, cx| {
-            run_menu(&desktop, crate::menus::MenuCommand::WorkspaceDose, window, cx);
+            run_menu(
+                &desktop,
+                crate::menus::MenuCommand::WorkspaceDose,
+                window,
+                cx,
+            );
             window.render_frame(cx);
             window.render_frame(cx);
             let from = {
@@ -1397,16 +2004,21 @@ fn workspace_context_and_responsive_layout_matrix(cx: &mut TestAppContext) {
                 gpui_kit::point(px(bounds[0] + bounds[2]), px(bounds[1] + bounds[3] * 0.5))
             };
             window.drag(from, gpui_kit::point(from.x + px(40.), from.y), cx);
-        }).unwrap();
+        })
+        .unwrap();
         let wide_sizes = cx.update(|cx| desktop.read(cx).dose_split.read(cx).sizes().clone());
         cx.simulate_window_resize(handle, size(px(800.), px(600.)));
-        cx.update_window(handle, |_, window, cx| { window.render_frame(cx); }).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
         cx.simulate_window_resize(handle, size(px(1440.), px(900.)));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(desktop.read(cx).dose_split.read(cx).sizes(), &wide_sizes);
             assert!(desktop.read(cx).requests.is_current(5, &ticket));
-        }).unwrap();
+        })
+        .unwrap();
     }
 }
 
@@ -1426,26 +2038,50 @@ fn workspace_empty_and_no_dose_layouts_remain_navigable(cx: &mut TestAppContext)
                 assert!(desktop.read(cx).data.is_none());
             }
         }
-    }).unwrap();
+    })
+    .unwrap();
     inject_demo(handle, &desktop, cx);
     cx.update_window(handle, |_, window, cx| {
         desktop.update(cx, |view, cx| {
-            let study = super::selected_study(view.session.as_ref().unwrap(),
-                &rtview_core::RtSelection { dose_uid: Some(String::new()), ..Default::default() },
-                &AtomicBool::new(false)).unwrap();
+            let study = super::selected_study(
+                view.session.as_ref().unwrap(),
+                &rtview_core::RtSelection {
+                    dose_uid: Some(String::new()),
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             let ticket = view.requests.start(0);
             view.receive(Event::Loaded(ticket, Ok(study)), cx);
         });
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceDose, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceDose,
+            window,
+            cx,
+        );
         window.render_frame(cx);
         assert!(desktop.read(cx).data.as_ref().unwrap().dose_grid.is_none());
         assert!(desktop.read(cx).curves.is_empty());
-        assert!(window.find("compute").visible());
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceOverview, window, cx);
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceDose, window, cx);
+        // dvh_panel 无独立"计算"按钮，断言实际存在的统计按钮以验证面板已渲染。
+        assert!(window.find("statistics").visible());
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceOverview,
+            window,
+            cx,
+        );
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceDose,
+            window,
+            cx,
+        );
         assert!(desktop.read(cx).curves.is_empty());
         assert!(!desktop.read(cx).computing_dvh);
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -1475,9 +2111,20 @@ fn patient_rs_collapse_and_roi_header_checks_preserve_identity_and_channel_scope
         window.click("tree-expand-RTSTRUCT:demo.struct", cx);
         assert!(window.try_find("roi-select-0").is_none());
         assert!(window.try_find("all-0").is_none());
-        assert!(desktop.read(cx).display_collapsed.contains("RTSTRUCT:demo.struct"));
+        assert!(
+            desktop
+                .read(cx)
+                .display_collapsed
+                .contains("RTSTRUCT:demo.struct")
+        );
         assert_eq!(desktop.read(cx).selected_roi, selection);
-        assert!(desktop.read(cx).rois.iter().all(|roi| roi.visible == [true; 3]));
+        assert!(
+            desktop
+                .read(cx)
+                .rois
+                .iter()
+                .all(|roi| roi.visible == [true; 3])
+        );
         for (lane, ticket) in tickets.iter().enumerate() {
             assert!(desktop.read(cx).requests.is_current(lane, ticket));
         }
@@ -1516,11 +2163,22 @@ fn patient_rs_collapse_and_roi_header_checks_preserve_identity_and_channel_scope
             assert!(view.roi_explorer.has_solo(1));
         });
         window.render_frame(cx);
-        let other_channels: Vec<_> = desktop.read(cx).rois.iter().map(|roi| [roi.visible[1], roi.visible[2]]).collect();
+        let other_channels: Vec<_> = desktop
+            .read(cx)
+            .rois
+            .iter()
+            .map(|roi| [roi.visible[1], roi.visible[2]])
+            .collect();
         window.click("all-0", cx);
         let view = desktop.read(cx);
         assert!(view.rois.iter().all(|roi| !roi.visible[0]));
-        assert_eq!(view.rois.iter().map(|roi| [roi.visible[1], roi.visible[2]]).collect::<Vec<_>>(), other_channels);
+        assert_eq!(
+            view.rois
+                .iter()
+                .map(|roi| [roi.visible[1], roi.visible[2]])
+                .collect::<Vec<_>>(),
+            other_channels
+        );
         assert!(view.roi_explorer.has_solo(1));
         assert!(view.roi_explorer.has_solo(2));
         assert_eq!(view.selected_roi, selection);
@@ -1532,37 +2190,44 @@ fn patient_rs_collapse_and_roi_header_checks_preserve_identity_and_channel_scope
 }
 
 #[gpui_kit::test]
-fn patient_rt_dropdown_selection_uses_transaction_and_empty_subset_is_noop(cx: &mut TestAppContext) {
+fn patient_rt_dropdown_selection_uses_transaction_and_empty_subset_is_noop(
+    cx: &mut TestAppContext,
+) {
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    let data = cx.update_window(handle, |_, window, cx| {
-        let data = desktop.update(cx, |view, cx| {
-            // DATA 工作区保留全部对象选择，但不展示 ROI 列表。
-            view.workspace.select(crate::workspace::WorkspaceTab::Data);
-            let ticket = view.requests.start(0);
-            view.toggle_roi_subset(&[], 0, cx);
-            assert!(view.requests.is_current(0, &ticket));
-            assert!(view.rois.iter().all(|roi| roi.visible == [true; 3]));
-            cx.notify();
-            view.data.as_ref().unwrap().clone()
-        });
-        window.render_frame(cx);
-        assert!(window.try_find("roi-0-0").is_none());
-        data
-    }).unwrap();
+    let data = cx
+        .update_window(handle, |_, window, cx| {
+            let data = desktop.update(cx, |view, cx| {
+                // DATA 工作区保留全部对象选择，但不展示 ROI 列表。
+                view.workspace.select(crate::workspace::WorkspaceTab::Data);
+                let ticket = view.requests.start(0);
+                view.toggle_roi_subset(&[], 0, cx);
+                assert!(view.requests.is_current(0, &ticket));
+                assert!(view.rois.iter().all(|roi| roi.visible == [true; 3]));
+                cx.notify();
+                view.data.as_ref().unwrap().clone()
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("roi-0-0").is_none());
+            data
+        })
+        .unwrap();
     for id in ["rt-select-RTSTRUCT", "rt-select-RTPLAN"] {
-        let ticket = cx.update_window(handle, |_, window, cx| {
-            let ticket = desktop.update(cx, |view, _| view.requests.start(0));
-            window.click(id, cx);
-            ticket
-        }).unwrap();
+        let ticket = cx
+            .update_window(handle, |_, window, cx| {
+                let ticket = desktop.update(cx, |view, _| view.requests.start(0));
+                window.click(id, cx);
+                ticket
+            })
+            .unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find("popup-menu").visible());
             window.within("popup-menu").click(1usize, cx);
-        }).unwrap();
+        })
+        .unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -1571,10 +2236,20 @@ fn patient_rt_dropdown_selection_uses_transaction_and_empty_subset_is_noop(cx: &
             assert!(!view.requests.is_current(0, &ticket));
             assert!(!view.loading);
             assert!(Arc::ptr_eq(view.data.as_ref().unwrap(), &data));
-            assert_eq!(view.selection.struct_uid.as_deref(), Some(data.struct_uid.as_str()));
-            assert_eq!(view.selection.plan_uid.as_deref(), Some(data.plan_uid.as_str()));
-            assert_eq!(view.selection.dose_uid.as_deref(), Some(data.dose_uid.as_str()));
-        }).unwrap();
+            assert_eq!(
+                view.selection.struct_uid.as_deref(),
+                Some(data.struct_uid.as_str())
+            );
+            assert_eq!(
+                view.selection.plan_uid.as_deref(),
+                Some(data.plan_uid.as_str())
+            );
+            assert_eq!(
+                view.selection.dose_uid.as_deref(),
+                Some(data.dose_uid.as_str())
+            );
+        })
+        .unwrap();
     }
 }
 
@@ -1584,19 +2259,26 @@ fn patient_dose_dropdown_handles_multiple_objects_none_and_auto(cx: &mut TestApp
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    let (data, alternate, rx) = cx.update_window(handle, |_, _, cx| {
-        desktop.update(cx, |view, cx| {
-            view.workspace.select(crate::workspace::WorkspaceTab::Data);
-            view.pool = CpuPool::new(7, 1);
-            let (tx, rx) = async_channel::bounded(32);
-            view.tx = tx;
-            let mut alternate = view.objects.iter().find(|object| object.modality == "RTDOSE").unwrap().clone();
-            alternate.uid = "synthetic.other-dose".into();
-            alternate.label = "Synthetic alternate dose".into();
-            cx.notify();
-            (view.data.as_ref().unwrap().clone(), alternate, rx)
+    let (data, alternate, rx) = cx
+        .update_window(handle, |_, _, cx| {
+            desktop.update(cx, |view, cx| {
+                view.workspace.select(crate::workspace::WorkspaceTab::Data);
+                view.pool = CpuPool::new(7, 1);
+                let (tx, rx) = async_channel::bounded(32);
+                view.tx = tx;
+                let mut alternate = view
+                    .objects
+                    .iter()
+                    .find(|object| object.modality == "RTDOSE")
+                    .unwrap()
+                    .clone();
+                alternate.uid = "synthetic.other-dose".into();
+                alternate.label = "Synthetic alternate dose".into();
+                cx.notify();
+                (view.data.as_ref().unwrap().clone(), alternate, rx)
+            })
         })
-    }).unwrap();
+        .unwrap();
     // Dose: 自动、不加载、合成附加对象、原始对象；原始对象不是首个真实条目。
     for (item, disabled) in [(1usize, true), (3, false), (1, true), (0, false)] {
         cx.update_window(handle, |_, window, cx| {
@@ -1606,15 +2288,21 @@ fn patient_dose_dropdown_handles_multiple_objects_none_and_auto(cx: &mut TestApp
                 cx.notify();
             });
             window.render_frame(cx);
-            window.scroll("sidebar", gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-2000.))), cx);
+            window.scroll(
+                "sidebar",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-2000.))),
+                cx,
+            );
             window.click("rt-select-RTDOSE", cx);
-        }).unwrap();
+        })
+        .unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find("popup-menu").visible());
             window.within("popup-menu").click(item, cx);
-        }).unwrap();
+        })
+        .unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, _, cx| {
             desktop.update(cx, |view, cx| {
@@ -1623,13 +2311,17 @@ fn patient_dose_dropdown_handles_multiple_objects_none_and_auto(cx: &mut TestApp
                 view.receive(event, cx);
                 let current = view.data.as_ref().unwrap();
                 assert_eq!(current.dose_grid.is_none(), disabled);
-                assert_eq!(view.selection.dose_uid.as_deref(), Some(if disabled { "" } else { data.dose_uid.as_str() }));
+                assert_eq!(
+                    view.selection.dose_uid.as_deref(),
+                    Some(if disabled { "" } else { data.dose_uid.as_str() })
+                );
                 assert_eq!(current.struct_uid, data.struct_uid);
                 assert_eq!(current.plan_uid, data.plan_uid);
                 assert!(Arc::ptr_eq(&current.pixel_data, &data.pixel_data));
                 assert!(!view.loading);
             });
-        }).unwrap();
+        })
+        .unwrap();
         cx.run_until_parked();
     }
     cx.update(|cx| desktop.read(cx).pool.shutdown().recv_blocking().unwrap());
@@ -1641,36 +2333,60 @@ fn typed_roi_explorer_flat_search_solo_and_locate_are_identity_safe(cx: &mut Tes
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    let (data, ticket, _ids) = cx.update_window(handle, |_, window, cx| {
-        let (data, ticket, ids) = desktop.update(cx, |view, cx| {
-            let mut data = (**view.data.as_ref().unwrap()).clone();
-            Arc::make_mut(&mut data.rois)[1].name = data.rois[0].name.clone();
-            view.rois[1].name = view.rois[0].name.clone();
-            view.data = Some(Arc::new(data));
-            let ids: Vec<_> = view.rois.iter().map(|r| r.id.clone()).collect();
-            let ids_copy = ids.clone();
-            let data = view.data.as_ref().unwrap().clone();
-            compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |curve| view.curves.push(curve)).unwrap();
-            let ticket = view.requests.start(5);
-            view.workspace.select(crate::workspace::WorkspaceTab::Structures);
-            cx.notify();
-            (data, ticket, ids_copy)
-        });
-        window.render_frame(cx);
-        window.click("roi-select-1", cx);
-        assert_eq!(desktop.read(cx).selected_roi.as_ref(), Some(&ids[1]));
-        run_menu(&desktop, crate::menus::MenuCommand::ToggleInspector, window, cx);
-        window.click("roi-assign-targets", cx);
-        assert_eq!(desktop.read(cx).roi_explorer.group(&ids[1]), RoiGroup::Targets);
-        assert_eq!(desktop.read(cx).roi_explorer.group(&ids[0]), RoiGroup::Unassigned);
-        window.click("inspector-close", cx);
-        desktop.update(cx, |view, cx| view.roi_search.update(cx, |input, cx| input.focus(window, cx)));
-        window.render_frame(cx);
-        window.input("2", cx);
-        window.press("enter", cx);
-        assert_eq!(desktop.read(cx).roi_search.read(cx).value().as_str(), "2", "input text");
-        (data, ticket, ids)
-    }).unwrap();
+    let (data, ticket, _ids) = cx
+        .update_window(handle, |_, window, cx| {
+            let (data, ticket, ids) = desktop.update(cx, |view, cx| {
+                let mut data = (**view.data.as_ref().unwrap()).clone();
+                Arc::make_mut(&mut data.rois)[1].name = data.rois[0].name.clone();
+                view.rois[1].name = view.rois[0].name.clone();
+                view.data = Some(Arc::new(data));
+                let ids: Vec<_> = view.rois.iter().map(|r| r.id.clone()).collect();
+                let ids_copy = ids.clone();
+                let data = view.data.as_ref().unwrap().clone();
+                compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |curve| {
+                    view.curves.push(curve)
+                })
+                .unwrap();
+                let ticket = view.requests.start(5);
+                view.workspace
+                    .select(crate::workspace::WorkspaceTab::Structures);
+                cx.notify();
+                (data, ticket, ids_copy)
+            });
+            window.render_frame(cx);
+            window.click("roi-select-1", cx);
+            assert_eq!(desktop.read(cx).selected_roi.as_ref(), Some(&ids[1]));
+            run_menu(
+                &desktop,
+                crate::menus::MenuCommand::ToggleInspector,
+                window,
+                cx,
+            );
+            window.click("roi-assign-targets", cx);
+            assert_eq!(
+                desktop.read(cx).roi_explorer.group(&ids[1]),
+                RoiGroup::Targets
+            );
+            assert_eq!(
+                desktop.read(cx).roi_explorer.group(&ids[0]),
+                RoiGroup::Unassigned
+            );
+            window.click("inspector-close", cx);
+            desktop.update(cx, |view, cx| {
+                view.roi_search
+                    .update(cx, |input, cx| input.focus(window, cx))
+            });
+            window.render_frame(cx);
+            window.input("2", cx);
+            window.press("enter", cx);
+            assert_eq!(
+                desktop.read(cx).roi_search.read(cx).value().as_str(),
+                "2",
+                "input text"
+            );
+            (data, ticket, ids)
+        })
+        .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1680,25 +2396,35 @@ fn typed_roi_explorer_flat_search_solo_and_locate_are_identity_safe(cx: &mut Tes
         assert!(!desktop.read(cx).rois[1].visible[0]);
         assert!(desktop.read(cx).rois[0].visible[0]);
         window.right_click("roi-select-1", cx);
-    }).unwrap();
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.within("popup-menu").click(1usize, cx);
-    }).unwrap();
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(!desktop.read(cx).rois[0].visible[0]);
         assert!(desktop.read(cx).rois[1].visible[0]);
-        assert!(desktop.read(cx).rois.iter().all(|r| r.visible[1] && r.visible[2]));
+        assert!(
+            desktop
+                .read(cx)
+                .rois
+                .iter()
+                .all(|r| r.visible[1] && r.visible[2])
+        );
         window.right_click("roi-select-1", cx);
-    }).unwrap();
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.within("popup-menu").click(5usize, cx);
-    }).unwrap();
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1707,12 +2433,14 @@ fn typed_roi_explorer_flat_search_solo_and_locate_are_identity_safe(cx: &mut Tes
         window.click("roi-1-0", cx);
         assert!(desktop.read(cx).rois[1].visible[0]);
         window.right_click("roi-select-1", cx);
-    }).unwrap();
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.within("popup-menu").click(2usize, cx);
-    }).unwrap();
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1725,7 +2453,10 @@ fn typed_roi_explorer_flat_search_solo_and_locate_are_identity_safe(cx: &mut Tes
         assert!(window.find("roi-select-0").visible());
         assert!(window.find("roi-select-1").visible());
         desktop.update(cx, |view, cx| {
-            let wrong = rtview_core::RoiId { struct_uid: "other".into(), number: 2 };
+            let wrong = rtview_core::RoiId {
+                struct_uid: "other".into(),
+                number: 2,
+            };
             view.toggle_roi_id(&wrong, 0, cx);
             view.locate_selected_roi(&wrong, cx);
             assert_eq!(view.spatial_focus.as_ref(), Some(&focus));
@@ -1733,13 +2464,16 @@ fn typed_roi_explorer_flat_search_solo_and_locate_are_identity_safe(cx: &mut Tes
             assert!(view.requests.is_current(5, &ticket));
             assert_eq!(view.curves.len(), 2);
         });
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
-fn patient_focus_tracks_slices_and_rejects_stale_frames_and_unregistered_sources(cx: &mut TestAppContext) {
-    use crate::tasks::CpuPool;
+fn patient_focus_tracks_slices_and_rejects_stale_frames_and_unregistered_sources(
+    cx: &mut TestAppContext,
+) {
     use super::{SliceStatus, Tool};
+    use crate::tasks::CpuPool;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
     cx.update_window(handle, |_, window, cx| {
@@ -1759,11 +2493,15 @@ fn patient_focus_tracks_slices_and_rejects_stale_frames_and_unregistered_sources
             view.set_slice(0, 1., cx);
             assert_eq!(view.spatial_focus.as_ref(), Some(&focus));
             let data = view.data.as_ref().unwrap().clone();
-            assert!(view.focus_patient([1., 1., 1.], "other", &data.frame_of_reference_uid).is_err());
+            assert!(
+                view.focus_patient([1., 1., 1.], "other", &data.frame_of_reference_uid)
+                    .is_err()
+            );
             assert_eq!(view.spatial_focus.as_ref(), Some(&focus));
             // 本用例只测坐标交互，显式提供已显示的整帧身份。
             view.painted_frames.borrow_mut()[0] = Some(super::PaintedSlice {
-                frame: view.frames[0].clone().unwrap(), trace: view.frame_traces[0].clone(),
+                frame: view.frames[0].clone().unwrap(),
+                trace: view.frame_traces[0].clone(),
             });
             view.views[0].bounds = [0., 0., 800., 700.];
             view.tool = Tool::Select;
@@ -1782,11 +2520,14 @@ fn patient_focus_tracks_slices_and_rejects_stale_frames_and_unregistered_sources
             assert!(view.cursor_patient.is_none()); // 新切片请求不沿用旧帧光标读数。
             view.pool.shutdown().recv_blocking().unwrap();
         });
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
-fn roi_selection_and_spatial_focus_follow_same_source_but_reset_on_new_study(cx: &mut TestAppContext) {
+fn roi_selection_and_spatial_focus_follow_same_source_but_reset_on_new_study(
+    cx: &mut TestAppContext,
+) {
     use crate::roi_explorer::RoiGroup;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
@@ -1800,14 +2541,26 @@ fn roi_selection_and_spatial_focus_follow_same_source_but_reset_on_new_study(cx:
                 assert!(view.rois[1].visible[column]);
                 assert!(!view.rois[0].visible[column]);
                 view.restore_solo(column, cx);
-                assert_eq!(view.rois.iter().map(|r| r.visible[column]).collect::<Vec<_>>(), before);
+                assert_eq!(
+                    view.rois
+                        .iter()
+                        .map(|r| r.visible[column])
+                        .collect::<Vec<_>>(),
+                    before
+                );
             }
             view.locate_selected_roi(&id, cx);
             let focus = view.spatial_focus.clone().unwrap();
             view.display_collapsed.insert("ct".into());
-            let next = super::selected_study(view.session.as_ref().unwrap(), &rtview_core::RtSelection {
-                dose_uid: Some(String::new()), ..Default::default()
-            }, &AtomicBool::new(false)).unwrap();
+            let next = super::selected_study(
+                view.session.as_ref().unwrap(),
+                &rtview_core::RtSelection {
+                    dose_uid: Some(String::new()),
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             let ticket = view.requests.start(0);
             view.receive(Event::Loaded(ticket, Ok(next)), cx);
             assert_eq!(view.spatial_focus.as_ref(), Some(&focus));
@@ -1831,7 +2584,8 @@ fn roi_selection_and_spatial_focus_follow_same_source_but_reset_on_new_study(cx:
             assert!(view.display_collapsed.is_empty());
             assert!(view.rois.iter().all(|r| r.visible == [false; 3]));
         });
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -1846,7 +2600,10 @@ fn dvh_and_wireframe_clicks_share_typed_roi_selection(cx: &mut TestAppContext) {
             Arc::make_mut(&mut data.rois)[1].name = data.rois[0].name.clone();
             view.rois[1].name = view.rois[0].name.clone();
             let ids: Vec<_> = view.rois.iter().map(|roi| roi.id.clone()).collect();
-            compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |curve| view.curves.push(curve)).unwrap();
+            compute_dvh(&data, &ids, 1., &AtomicBool::new(false), |curve| {
+                view.curves.push(curve)
+            })
+            .unwrap();
             view.workspace.set_layout(Mode::Dvh);
             cx.notify();
             (ids[1].clone(), view.curves.clone())
@@ -1854,38 +2611,75 @@ fn dvh_and_wireframe_clicks_share_typed_roi_selection(cx: &mut TestAppContext) {
         window.render_frame(cx);
         let screen = desktop.update(cx, |view, _| {
             let (series, bounds) = view.plot_series();
-            series[1].iter().map(|point| bounds.to_screen(*point, view.plot_bounds))
-                .find(|screen| super::plot::nearest_point(&series, bounds, view.plot_bounds, *screen)
-                    .is_some_and(|hit| hit.series_index == 1)).unwrap()
+            series[1]
+                .iter()
+                .map(|point| bounds.to_screen(*point, view.plot_bounds))
+                .find(|screen| {
+                    super::plot::nearest_point(&series, bounds, view.plot_bounds, *screen)
+                        .is_some_and(|hit| hit.series_index == 1)
+                })
+                .unwrap()
         });
-        window.dispatch_event(gpui_kit::MouseDownEvent {
-            button: gpui_kit::MouseButton::Left, position: gpui_kit::point(px(screen[0]), px(screen[1])),
-            modifiers: Default::default(), click_count: 1, first_mouse: false,
-        }.to_platform_input(), cx);
+        window.dispatch_event(
+            gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: gpui_kit::point(px(screen[0]), px(screen[1])),
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
         assert_eq!(desktop.read(cx).selected_roi.as_ref(), Some(&id));
         assert_eq!(desktop.read(cx).curves, curve_points);
-        run_menu(&desktop, crate::menus::MenuCommand::WorkspaceThreeD, window, cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceThreeD,
+            window,
+            cx,
+        );
         window.render_frame(cx);
         let position = desktop.update(cx, |view, _| {
             let bounds = view.wire_bounds;
             let p = [bounds[0] + 40., bounds[1] + 50.];
             let geometry = Arc::new(rtview_core::Wireframe {
-                vertices: vec![], edges: vec![[0, 1]],
+                vertices: vec![],
+                edges: vec![[0, 1]],
             });
             view.projected = vec![super::Projected {
-                id: id.clone(), mesh: geometry,
-                vertices: vec![super::ProjectedPoint { screen: p, depth: 0., depth_norm: 0.5 },
-                    super::ProjectedPoint { screen: [p[0] + 40., p[1]], depth: 0., depth_norm: 0.5 }],
+                id: id.clone(),
+                mesh: geometry,
+                vertices: vec![
+                    super::ProjectedPoint {
+                        screen: p,
+                        depth: 0.,
+                        depth_norm: 0.5,
+                    },
+                    super::ProjectedPoint {
+                        screen: [p[0] + 40., p[1]],
+                        depth: 0.,
+                        depth_norm: 0.5,
+                    },
+                ],
             }];
             view.selected_roi = None;
             p
         });
-        window.dispatch_event(gpui_kit::MouseDownEvent {
-            button: gpui_kit::MouseButton::Left, position: gpui_kit::point(px(position[0]), px(position[1])),
-            modifiers: Default::default(), click_count: 1, first_mouse: false,
-        }.to_platform_input(), cx);
+        window.dispatch_event(
+            gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: gpui_kit::point(px(position[0]), px(position[1])),
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
         assert_eq!(desktop.read(cx).selected_roi.as_ref(), Some(&id));
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -2132,33 +2926,69 @@ fn retired_slice_frame_releases_only_frames_no_longer_displayed(cx: &mut TestApp
         desktop.update(cx, |view, _| {
             view.requests.advance_generation();
             let data = view.data.as_ref().unwrap();
-            let geometry = Arc::new(rtview_core::compute_slice(data, &rtview_core::SliceRequest {
-                orientation: ORIENTATIONS[0], slice_index: view.voxel[2],
-                window_center: view.center, window_width: view.width,
-                visible_rois: vec![], dose_percentages: vec![],
-            }, &AtomicBool::new(false)).unwrap());
-            let key = ImageKey { data_revision: data.content_revision.clone(), axis: 0, index: view.voxel[2],
-                center: view.center.to_bits(), width: view.width.to_bits(), levels: view.doses.percentages_key(),
-                visible_rois: view.rois.iter().filter(|roi| roi.visible[0]).map(|roi| roi.id.clone()).collect() };
-            let image = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(
-                geometry.width as u32, geometry.height as u32))]));
-            let frame = Arc::new(SliceFrame { image, geometry, key: key.clone() });
-            view.cache.lock().unwrap().images.insert(key.clone(), frame.clone(), 17);
+            let geometry = Arc::new(
+                rtview_core::compute_slice(
+                    data,
+                    &rtview_core::SliceRequest {
+                        orientation: ORIENTATIONS[0],
+                        slice_index: view.voxel[2],
+                        window_center: view.center,
+                        window_width: view.width,
+                        visible_rois: vec![],
+                        dose_percentages: vec![],
+                    },
+                    &AtomicBool::new(false),
+                )
+                .unwrap(),
+            );
+            let key = ImageKey {
+                data_revision: data.content_revision.clone(),
+                axis: 0,
+                index: view.voxel[2],
+                center: view.center.to_bits(),
+                width: view.width.to_bits(),
+                levels: view.doses.percentages_key(),
+                visible_rois: view
+                    .rois
+                    .iter()
+                    .filter(|roi| roi.visible[0])
+                    .map(|roi| roi.id.clone())
+                    .collect(),
+            };
+            let image = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
+                image::RgbaImage::new(geometry.width as u32, geometry.height as u32),
+            )]));
+            let frame = Arc::new(SliceFrame {
+                image,
+                geometry,
+                key: key.clone(),
+            });
+            view.cache
+                .lock()
+                .unwrap()
+                .images
+                .insert(key.clone(), frame.clone(), 17);
             view.frames[0] = Some(frame);
             view.requested_frames[0] = Some(key);
             view.slice_status[0] = SliceStatus::Ready;
         });
-    }).unwrap();
-    let image = cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        desktop.read(cx).frames[0].as_ref().unwrap().image.clone()
-    }).unwrap();
+    })
+    .unwrap();
+    let image = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            desktop.read(cx).frames[0].as_ref().unwrap().image.clone()
+        })
+        .unwrap();
     cx.update_window(handle, |_, window, cx| {
         assert!(window.has_image_atlas_entry(&image));
         // 即使缓存淘汰，当前槽位仍持帧，atlas 必须保留。
-        desktop.update(cx, |view, _| { view.cache.lock().unwrap().images.clear(); });
+        desktop.update(cx, |view, _| {
+            view.cache.lock().unwrap().images.clear();
+        });
         window.render_frame(cx);
-    }).unwrap();
+    })
+    .unwrap();
     cx.update_window(handle, |_, window, cx| {
         assert!(window.has_image_atlas_entry(&image));
         desktop.update(cx, |view, _| {
@@ -2167,12 +2997,14 @@ fn retired_slice_frame_releases_only_frames_no_longer_displayed(cx: &mut TestApp
             view.workspace.set_layout(Mode::Wireframe);
         });
         window.render_frame(cx);
-    }).unwrap();
+    })
+    .unwrap();
     cx.update_window(handle, |_, window, cx| {
         // 无切片 canvas 的模式也必须回收，不能依赖绘制新影像。
         assert!(!window.has_image_atlas_entry(&image));
         assert!(desktop.read(cx).uploaded_images.borrow().is_empty());
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]
@@ -2377,8 +3209,14 @@ fn visible_dvh_stats_and_export_share_roi_identity_and_current_color(cx: &mut Te
             assert_eq!(metadata["dose_step_gy"], 1.0);
             assert_eq!(metadata["dose_unit"], "Gy");
             assert_eq!(metadata["volume_unit"], "cm3");
-            assert_eq!(metadata["ct_series_uid"], view.data.as_ref().unwrap().series_instance_uid);
-            assert_eq!(metadata["rtstruct_uid"], view.data.as_ref().unwrap().struct_uid);
+            assert_eq!(
+                metadata["ct_series_uid"],
+                view.data.as_ref().unwrap().series_instance_uid
+            );
+            assert_eq!(
+                metadata["rtstruct_uid"],
+                view.data.as_ref().unwrap().struct_uid
+            );
             assert_eq!(metadata["rtplan_uid"], view.data.as_ref().unwrap().plan_uid);
             assert_eq!(metadata["dose_disabled"], false);
             assert_eq!(metadata["rois"].as_array().unwrap().len(), 1);
@@ -2430,62 +3268,95 @@ fn dvh_display_units_use_tenth_cgy_without_rounding_raw_statistics() {
 fn dvh_ui_show_finishes_with_default_gy_step_and_visible_raw_curve(cx: &mut TestAppContext) {
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| {
-        for roi in &mut view.rois { roi.visible[2] = false; }
-        view.pool = crate::tasks::CpuPool::new(7, 1);
-        let (tx, rx) = async_channel::bounded(8);
-        view.tx = tx;
-        let id = view.rois[0].id.clone();
-        view.toggle_dvh_selection(Some(&id), cx);
-        assert!(view.computing_dvh);
-        assert_eq!(view.dvh_metadata.as_ref().unwrap().dose_step, 0.01);
-        for _ in 0..2 { view.receive(rx.recv_blocking().unwrap(), cx); }
-        assert!(!view.computing_dvh);
-        assert_eq!(view.curves.len(), 1);
-        assert_eq!(view.curves[0].id, id);
-        assert_eq!(view.displayed_curves(), view.curves.iter().collect::<Vec<_>>());
-        assert_eq!(view.curve_stats(0), Some(rtview_core::statistics(&view.curves[0])));
-        assert_eq!(view.dvh_metadata.as_ref().unwrap().dose_step, 0.01);
-        view.pool.shutdown().recv_blocking().unwrap();
-    })).unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            for roi in &mut view.rois {
+                roi.visible[2] = false;
+            }
+            view.pool = crate::tasks::CpuPool::new(7, 1);
+            let (tx, rx) = async_channel::bounded(8);
+            view.tx = tx;
+            let id = view.rois[0].id.clone();
+            view.toggle_dvh_selection(Some(&id), cx);
+            assert!(view.computing_dvh);
+            assert_eq!(view.dvh_metadata.as_ref().unwrap().dose_step, 0.01);
+            for _ in 0..2 {
+                view.receive(rx.recv_blocking().unwrap(), cx);
+            }
+            assert!(!view.computing_dvh);
+            assert_eq!(view.curves.len(), 1);
+            assert_eq!(view.curves[0].id, id);
+            assert_eq!(
+                view.displayed_curves(),
+                view.curves.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                view.curve_stats(0),
+                Some(rtview_core::statistics(&view.curves[0]))
+            );
+            assert_eq!(view.dvh_metadata.as_ref().unwrap().dose_step, 0.01);
+            view.pool.shutdown().recv_blocking().unwrap();
+        })
+    })
+    .unwrap();
 }
 
 fn demo_dvh_curves(view: &Desktop) -> Vec<rtview_core::DvhCurve> {
     let ids: Vec<_> = view.rois.iter().map(|roi| roi.id.clone()).collect();
     let mut curves = Vec::new();
-    compute_dvh(view.data.as_ref().unwrap(), &ids, 1., &AtomicBool::new(false), |curve| {
-        curves.push(curve);
-    }).unwrap();
+    compute_dvh(
+        view.data.as_ref().unwrap(),
+        &ids,
+        1.,
+        &AtomicBool::new(false),
+        |curve| {
+            curves.push(curve);
+        },
+    )
+    .unwrap();
     curves
 }
 
 #[gpui_kit::test]
 fn dvh_ui_new_source_and_show_without_results_never_submit(cx: &mut TestAppContext) {
     let (handle, desktop) = setup(cx);
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| {
-        view.pool.close();
-        let ticket = view.requests.start(0);
-        view.receive(Event::Loaded(ticket, loaded(StudySession::demo(), &AtomicBool::new(false))), cx);
-        assert!(view.rois.iter().all(|roi| roi.visible == [false; 3] && !roi.dvh_selected));
-        assert!(!view.computing_dvh);
-        assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
-        assert!(view.dvh_batch_ids.is_empty());
-        assert_eq!(view.dvh_batch_state, "未计算");
-        let ticket = view.requests.start(5);
-        let id = view.rois[0].id.clone();
-        view.toggle_roi_id(&id, 2, cx);
-        assert!(view.rois[0].visible[2]);
-        view.toggle_all(2, cx);
-        view.toggle_all(2, cx);
-        view.solo_roi(&id, 2, cx);
-        view.restore_solo(2, cx);
-        assert!(view.rois.iter().all(|roi| !roi.dvh_selected));
-        assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
-        assert!(view.displayed_indices().is_empty());
-        assert!(!view.computing_dvh && view.requests.is_current(5, &ticket));
-        assert!(!ticket.cancel.load(std::sync::atomic::Ordering::Relaxed));
-        assert_eq!(view.dvh_batch_state, "未计算");
-    })).unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            view.pool.close();
+            let ticket = view.requests.start(0);
+            view.receive(
+                Event::Loaded(
+                    ticket,
+                    loaded(StudySession::demo(), &AtomicBool::new(false)),
+                ),
+                cx,
+            );
+            assert!(
+                view.rois
+                    .iter()
+                    .all(|roi| roi.visible == [false; 3] && !roi.dvh_selected)
+            );
+            assert!(!view.computing_dvh);
+            assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+            assert!(view.dvh_batch_ids.is_empty());
+            assert_eq!(view.dvh_batch_state, "未计算");
+            let ticket = view.requests.start(5);
+            let id = view.rois[0].id.clone();
+            view.toggle_roi_id(&id, 2, cx);
+            assert!(view.rois[0].visible[2]);
+            view.toggle_all(2, cx);
+            view.toggle_all(2, cx);
+            view.solo_roi(&id, 2, cx);
+            view.restore_solo(2, cx);
+            assert!(view.rois.iter().all(|roi| !roi.dvh_selected));
+            assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+            assert!(view.displayed_indices().is_empty());
+            assert!(!view.computing_dvh && view.requests.is_current(5, &ticket));
+            assert!(!ticket.cancel.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(view.dvh_batch_state, "未计算");
+        })
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -2493,96 +3364,127 @@ fn dvh_ui_show_round_trip_keeps_results_metadata_stats_and_ticket(cx: &mut TestA
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| {
-        view.curves = demo_dvh_curves(view);
-        set_demo_dvh_metadata(view, 1.);
-        let curves = view.curves.clone();
-        let metadata = view.dvh_metadata.clone();
-        let stats = view.curve_stats(0).unwrap();
-        let ticket = view.requests.start(5);
-        view.computing_dvh = true;
-        view.dvh_batch_ids = view.rois.iter().map(|roi| roi.id.clone()).collect();
-        view.dvh_batch_state = "计算中";
-        let batch = view.dvh_batch_ids.clone();
-        let members = view.displayed_indices();
-        let (plot, bounds) = view.plot_series();
-        let key = view.plot_key();
-        view.screen_series(key, bounds, [0., 0., 400., 200.], &plot, &vec![false; plot.len()]);
-        view.tracker = crate::plot::nearest_point(&plot, bounds, [0., 0., 400., 200.], [20., 20.]);
-        assert!(view.tracker.is_some());
-        view.toggle_all(2, cx);
-        assert!(view.tracker.is_none());
-        assert!(view.rois.iter().all(|roi| !roi.visible[2] && !roi.dvh_selected));
-        assert!(view.dvh_cache.borrow().screen.is_none());
-        assert!(view.displayed_indices().is_empty());
-        assert!(view.plot_series().0.is_empty());
-        assert_eq!(view.dvh_cache.borrow().stats.get(&0), Some(&stats));
-        assert!(view.export_curves().is_empty());
-        assert!(view.computing_dvh && view.requests.is_current(5, &ticket));
-        assert!(!ticket.cancel.load(std::sync::atomic::Ordering::Relaxed));
-        view.toggle_all(2, cx);
-        assert_eq!(*view.displayed_indices(), *members);
-        let (shown, shown_bounds) = view.plot_series();
-        assert!(!Arc::ptr_eq(&plot, &shown));
-        assert_eq!(*shown, *plot);
-        assert_eq!(shown_bounds, bounds);
-        assert_eq!(view.curves, curves);
-        assert_eq!(view.dvh_metadata, metadata);
-        assert_eq!(view.curve_stats(0), Some(stats));
-        assert_eq!(view.dvh_batch_ids, batch);
-        assert_eq!(view.dvh_batch_state, "计算中");
-        assert!(view.computing_dvh && view.requests.is_current(5, &ticket));
-    })).unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            view.curves = demo_dvh_curves(view);
+            set_demo_dvh_metadata(view, 1.);
+            let curves = view.curves.clone();
+            let metadata = view.dvh_metadata.clone();
+            let stats = view.curve_stats(0).unwrap();
+            let ticket = view.requests.start(5);
+            view.computing_dvh = true;
+            view.dvh_batch_ids = view.rois.iter().map(|roi| roi.id.clone()).collect();
+            view.dvh_batch_state = "计算中";
+            let batch = view.dvh_batch_ids.clone();
+            let members = view.displayed_indices();
+            let (plot, bounds) = view.plot_series();
+            let key = view.plot_key();
+            view.screen_series(
+                key,
+                bounds,
+                [0., 0., 400., 200.],
+                &plot,
+                &vec![false; plot.len()],
+            );
+            view.tracker =
+                crate::plot::nearest_point(&plot, bounds, [0., 0., 400., 200.], [20., 20.]);
+            assert!(view.tracker.is_some());
+            view.toggle_all(2, cx);
+            assert!(view.tracker.is_none());
+            assert!(
+                view.rois
+                    .iter()
+                    .all(|roi| !roi.visible[2] && !roi.dvh_selected)
+            );
+            assert!(view.dvh_cache.borrow().screen.is_none());
+            assert!(view.displayed_indices().is_empty());
+            assert!(view.plot_series().0.is_empty());
+            assert_eq!(view.dvh_cache.borrow().stats.get(&0), Some(&stats));
+            assert!(view.export_curves().is_empty());
+            assert!(view.computing_dvh && view.requests.is_current(5, &ticket));
+            assert!(!ticket.cancel.load(std::sync::atomic::Ordering::Relaxed));
+            view.toggle_all(2, cx);
+            assert_eq!(*view.displayed_indices(), *members);
+            let (shown, shown_bounds) = view.plot_series();
+            assert!(!Arc::ptr_eq(&plot, &shown));
+            assert_eq!(*shown, *plot);
+            assert_eq!(shown_bounds, bounds);
+            assert_eq!(view.curves, curves);
+            assert_eq!(view.dvh_metadata, metadata);
+            assert_eq!(view.curve_stats(0), Some(stats));
+            assert_eq!(view.dvh_batch_ids, batch);
+            assert_eq!(view.dvh_batch_state, "计算中");
+            assert!(view.computing_dvh && view.requests.is_current(5, &ticket));
+        })
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
 fn dvh_ui_calculation_selection_auto_submits_by_stable_identity(cx: &mut TestAppContext) {
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| {
-        view.curves = demo_dvh_curves(view);
-        let stale_curve = view.curves[0].clone();
-        set_demo_dvh_metadata(view, 1.);
-        assert!(view.curve_stats(0).is_some());
-        view.rois[1].name = view.rois[0].name.clone();
-        for roi in &mut view.rois { roi.visible[2] = false; }
-        let id = view.rois[1].id.clone();
-        view.select_roi(view.rois[0].id.clone(), cx);
-        let focus = view.selected_roi.clone();
-        let visible: Vec<_> = view.rois.iter().map(|roi| roi.visible).collect();
-        let ticket = view.requests.start(5);
-        view.computing_dvh = true;
-        view.toggle_dvh_selection(Some(&id), cx);
-        assert!(!view.rois[0].dvh_selected && view.rois[1].dvh_selected);
-        assert_eq!(view.dvh_batch_ids, vec![id.clone()]);
-        // 已关闭线程池，自动提交会立即失败，但必须取消旧批次并清空旧缓存。
-        assert_eq!(view.dvh_batch_state, "失败");
-        assert!(!view.requests.is_current(5, &ticket));
-        assert!(ticket.cancel.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
-        assert!(view.dvh_cache.borrow().stats.is_empty());
-        view.receive(Event::Curve(ticket.clone(), stale_curve), cx);
-        view.receive(Event::DvhDone(ticket, Ok(()), 1), cx);
-        assert!(view.curves.is_empty());
-        assert_eq!(view.dvh_batch_state, "失败");
-        let unknown = rtview_core::RoiId { struct_uid: "other-struct".into(), number: id.number };
-        view.toggle_dvh_selection(Some(&unknown), cx);
-        assert_eq!(view.dvh_batch_ids, vec![id]);
-        view.toggle_dvh_selection(None, cx);
-        assert!(view.rois.iter().all(|roi| roi.dvh_selected));
-        assert_eq!(view.dvh_batch_ids, view.rois.iter().map(|roi| roi.id.clone()).collect::<Vec<_>>());
-        let ticket = view.requests.start(5);
-        view.computing_dvh = true;
-        view.toggle_dvh_selection(None, cx);
-        assert!(view.rois.iter().all(|roi| !roi.dvh_selected));
-        assert!(!view.requests.is_current(5, &ticket));
-        assert!(!view.computing_dvh);
-        assert!(view.dvh_batch_ids.is_empty());
-        assert_eq!(view.dvh_batch_state, "未计算");
-        assert_eq!(view.selected_roi, focus);
-        assert!(view.tracker.is_none());
-        assert_eq!(view.rois.iter().map(|roi| roi.visible).collect::<Vec<_>>(), visible);
-    })).unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            view.curves = demo_dvh_curves(view);
+            let stale_curve = view.curves[0].clone();
+            set_demo_dvh_metadata(view, 1.);
+            assert!(view.curve_stats(0).is_some());
+            view.rois[1].name = view.rois[0].name.clone();
+            for roi in &mut view.rois {
+                roi.visible[2] = false;
+            }
+            let id = view.rois[1].id.clone();
+            view.select_roi(view.rois[0].id.clone(), cx);
+            let focus = view.selected_roi.clone();
+            let visible: Vec<_> = view.rois.iter().map(|roi| roi.visible).collect();
+            let ticket = view.requests.start(5);
+            view.computing_dvh = true;
+            view.toggle_dvh_selection(Some(&id), cx);
+            assert!(!view.rois[0].dvh_selected && view.rois[1].dvh_selected);
+            assert_eq!(view.dvh_batch_ids, vec![id.clone()]);
+            // 已关闭线程池，自动提交会立即失败，但必须取消旧批次并清空旧缓存。
+            assert_eq!(view.dvh_batch_state, "失败");
+            assert!(!view.requests.is_current(5, &ticket));
+            assert!(ticket.cancel.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+            assert!(view.dvh_cache.borrow().stats.is_empty());
+            view.receive(Event::Curve(ticket.clone(), stale_curve), cx);
+            view.receive(Event::DvhDone(ticket, Ok(()), 1), cx);
+            assert!(view.curves.is_empty());
+            assert_eq!(view.dvh_batch_state, "失败");
+            let unknown = rtview_core::RoiId {
+                struct_uid: "other-struct".into(),
+                number: id.number,
+            };
+            view.toggle_dvh_selection(Some(&unknown), cx);
+            assert_eq!(view.dvh_batch_ids, vec![id]);
+            view.toggle_dvh_selection(None, cx);
+            assert!(view.rois.iter().all(|roi| roi.dvh_selected));
+            assert_eq!(
+                view.dvh_batch_ids,
+                view.rois
+                    .iter()
+                    .map(|roi| roi.id.clone())
+                    .collect::<Vec<_>>()
+            );
+            let ticket = view.requests.start(5);
+            view.computing_dvh = true;
+            view.toggle_dvh_selection(None, cx);
+            assert!(view.rois.iter().all(|roi| !roi.dvh_selected));
+            assert!(!view.requests.is_current(5, &ticket));
+            assert!(!view.computing_dvh);
+            assert!(view.dvh_batch_ids.is_empty());
+            assert_eq!(view.dvh_batch_state, "未计算");
+            assert_eq!(view.selected_roi, focus);
+            assert!(view.tracker.is_none());
+            assert_eq!(
+                view.rois.iter().map(|roi| roi.visible).collect::<Vec<_>>(),
+                visible
+            );
+        })
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -2590,60 +3492,66 @@ fn dvh_ui_empty_selection_preserves_completed_or_running_batch(cx: &mut TestAppC
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| {
-        view.curves = demo_dvh_curves(view);
-        set_demo_dvh_metadata(view, 1.);
-        view.dvh_batch_ids = view.rois.iter().map(|roi| roi.id.clone()).collect();
-        let curves = view.curves.clone();
-        let metadata = view.dvh_metadata.clone();
-        let batch = view.dvh_batch_ids.clone();
-        let stats = view.curve_stats(0);
-        let members = view.displayed_indices();
-        let (plot, _) = view.plot_series();
-        let ticket = view.requests.start(5);
-        assert!(view.rois.iter().all(|roi| !roi.dvh_selected));
-        for computing in [false, true] {
-            view.computing_dvh = computing;
-            view.dvh_batch_state = if computing { "计算中" } else { "已完成" };
-            let state = view.dvh_batch_state;
-            view.compute_dvh(cx);
-            assert!(view.status.contains("请先勾选"));
-            assert_eq!(view.curves, curves);
-            assert_eq!(view.dvh_metadata, metadata);
-            assert_eq!(view.dvh_batch_ids, batch);
-            assert_eq!(view.dvh_batch_state, state);
-            assert_eq!(view.computing_dvh, computing);
-            assert_eq!(view.curve_stats(0), stats);
-            assert!(Arc::ptr_eq(&members, &view.displayed_indices()));
-            assert!(Arc::ptr_eq(&plot, &view.plot_series().0));
-            assert!(view.requests.is_current(5, &ticket));
-            assert!(!ticket.cancel.load(std::sync::atomic::Ordering::Relaxed));
-        }
-    })).unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            view.curves = demo_dvh_curves(view);
+            set_demo_dvh_metadata(view, 1.);
+            view.dvh_batch_ids = view.rois.iter().map(|roi| roi.id.clone()).collect();
+            let curves = view.curves.clone();
+            let metadata = view.dvh_metadata.clone();
+            let batch = view.dvh_batch_ids.clone();
+            let stats = view.curve_stats(0);
+            let members = view.displayed_indices();
+            let (plot, _) = view.plot_series();
+            let ticket = view.requests.start(5);
+            assert!(view.rois.iter().all(|roi| !roi.dvh_selected));
+            for computing in [false, true] {
+                view.computing_dvh = computing;
+                view.dvh_batch_state = if computing { "计算中" } else { "已完成" };
+                let state = view.dvh_batch_state;
+                view.compute_dvh(cx);
+                assert!(view.status.contains("请先勾选"));
+                assert_eq!(view.curves, curves);
+                assert_eq!(view.dvh_metadata, metadata);
+                assert_eq!(view.dvh_batch_ids, batch);
+                assert_eq!(view.dvh_batch_state, state);
+                assert_eq!(view.computing_dvh, computing);
+                assert_eq!(view.curve_stats(0), stats);
+                assert!(Arc::ptr_eq(&members, &view.displayed_indices()));
+                assert!(Arc::ptr_eq(&plot, &view.plot_series().0));
+                assert!(view.requests.is_current(5, &ticket));
+                assert!(!ticket.cancel.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        })
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
 fn dvh_ui_explicit_submission_uses_calculation_selection_not_show(cx: &mut TestAppContext) {
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| {
-        // 已关闭线程池：提交立即拒绝，仍可检查真实 handler 冻结的计算集合。
-        view.rois[0].visible[2] = true;
-        view.rois[0].dvh_selected = false;
-        view.rois[1].visible[2] = false;
-        view.rois[1].dvh_selected = true;
-        let selected = view.rois[1].id.clone();
-        let previous = view.requests.start(5);
-        view.compute_dvh(cx);
-        assert_eq!(view.dvh_batch_ids, vec![selected]);
-        assert!(!view.requests.is_current(5, &previous));
-        assert_eq!(view.dvh_batch_state, "失败");
-        assert!(view.status.contains("DVH失败"));
-        assert!(!view.computing_dvh);
-        assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
-        assert!(view.rois[0].visible[2] && !view.rois[0].dvh_selected);
-        assert!(!view.rois[1].visible[2] && view.rois[1].dvh_selected);
-    })).unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            // 已关闭线程池：提交立即拒绝，仍可检查真实 handler 冻结的计算集合。
+            view.rois[0].visible[2] = true;
+            view.rois[0].dvh_selected = false;
+            view.rois[1].visible[2] = false;
+            view.rois[1].dvh_selected = true;
+            let selected = view.rois[1].id.clone();
+            let previous = view.requests.start(5);
+            view.compute_dvh(cx);
+            assert_eq!(view.dvh_batch_ids, vec![selected]);
+            assert!(!view.requests.is_current(5, &previous));
+            assert_eq!(view.dvh_batch_state, "失败");
+            assert!(view.status.contains("DVH失败"));
+            assert!(!view.computing_dvh);
+            assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+            assert!(view.rois[0].visible[2] && !view.rois[0].dvh_selected);
+            assert!(!view.rois[1].visible[2] && view.rois[1].dvh_selected);
+        })
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -2651,45 +3559,49 @@ fn dvh_ui_running_batch_accepts_hidden_results_before_step_is_confirmed(cx: &mut
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, window, cx| desktop.update(cx, |view, cx| {
-        let curves = demo_dvh_curves(view);
-        let submitted = curves[0].id.clone();
-        view.rois[0].dvh_selected = true;
-        view.rois[1].dvh_selected = false;
-        let ticket = view.requests.start(5);
-        view.dvh_batch_ids = vec![submitted.clone()];
-        view.dvh_batch_state = "计算中";
-        view.computing_dvh = true;
-        set_demo_dvh_metadata(view, 1.);
-        let metadata = view.dvh_metadata.clone();
-        view.toggle_all(2, cx);
-        // 隐藏曲线或编辑尚未按 Enter 确认的步长，不改变当前批次。
-        view.step_input.update(cx, |input, cx| input.set_value("2", window, cx));
-        assert!(view.requests.is_current(5, &ticket) && view.computing_dvh);
-        assert_eq!(view.dvh_batch_ids, vec![submitted.clone()]);
-        assert_eq!(view.dvh_metadata, metadata);
-        let hidden_members = view.displayed_indices();
-        let (hidden_plot, _) = view.plot_series();
-        view.receive(Event::Curve(ticket.clone(), curves[0].clone()), cx);
-        assert_eq!(view.curves, vec![curves[0].clone()]);
-        assert!(!view.rois[0].visible[2] && view.rois[0].dvh_selected);
-        assert!(Arc::ptr_eq(&hidden_members, &view.displayed_indices()));
-        assert!(Arc::ptr_eq(&hidden_plot, &view.plot_series().0));
-        assert!(view.export_curves().is_empty());
-        view.receive(Event::DvhDone(ticket.clone(), Ok(()), 1), cx);
-        assert_eq!(view.dvh_batch_state, "已完成");
-        assert!(!view.computing_dvh);
-        assert_eq!(view.dvh_metadata, metadata);
-        assert_eq!(view.dvh_batch_ids, vec![submitted.clone()]);
-        let stats = view.curve_stats(0);
-        assert!(stats.is_some());
-        view.toggle_roi_id(&submitted, 2, cx);
-        assert_eq!(&*view.displayed_indices(), &[0]);
-        assert_eq!(view.export_curves().len(), 1);
-        assert_eq!(view.curve_stats(0), stats);
-        assert!(view.rois[0].dvh_selected && !view.rois[1].dvh_selected);
-        assert!(view.requests.is_current(5, &ticket));
-    })).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            let curves = demo_dvh_curves(view);
+            let submitted = curves[0].id.clone();
+            view.rois[0].dvh_selected = true;
+            view.rois[1].dvh_selected = false;
+            let ticket = view.requests.start(5);
+            view.dvh_batch_ids = vec![submitted.clone()];
+            view.dvh_batch_state = "计算中";
+            view.computing_dvh = true;
+            set_demo_dvh_metadata(view, 1.);
+            let metadata = view.dvh_metadata.clone();
+            view.toggle_all(2, cx);
+            // 隐藏曲线或编辑尚未按 Enter 确认的步长，不改变当前批次。
+            view.step_input
+                .update(cx, |input, cx| input.set_value("2", window, cx));
+            assert!(view.requests.is_current(5, &ticket) && view.computing_dvh);
+            assert_eq!(view.dvh_batch_ids, vec![submitted.clone()]);
+            assert_eq!(view.dvh_metadata, metadata);
+            let hidden_members = view.displayed_indices();
+            let (hidden_plot, _) = view.plot_series();
+            view.receive(Event::Curve(ticket.clone(), curves[0].clone()), cx);
+            assert_eq!(view.curves, vec![curves[0].clone()]);
+            assert!(!view.rois[0].visible[2] && view.rois[0].dvh_selected);
+            assert!(Arc::ptr_eq(&hidden_members, &view.displayed_indices()));
+            assert!(Arc::ptr_eq(&hidden_plot, &view.plot_series().0));
+            assert!(view.export_curves().is_empty());
+            view.receive(Event::DvhDone(ticket.clone(), Ok(()), 1), cx);
+            assert_eq!(view.dvh_batch_state, "已完成");
+            assert!(!view.computing_dvh);
+            assert_eq!(view.dvh_metadata, metadata);
+            assert_eq!(view.dvh_batch_ids, vec![submitted.clone()]);
+            let stats = view.curve_stats(0);
+            assert!(stats.is_some());
+            view.toggle_roi_id(&submitted, 2, cx);
+            assert_eq!(&*view.displayed_indices(), &[0]);
+            assert_eq!(view.export_curves().len(), 1);
+            assert_eq!(view.curve_stats(0), stats);
+            assert!(view.rois[0].dvh_selected && !view.rois[1].dvh_selected);
+            assert!(view.requests.is_current(5, &ticket));
+        })
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -2697,44 +3609,64 @@ fn dvh_ui_cancel_failure_and_stale_callbacks_preserve_retry_selection(cx: &mut T
     use super::{TaskFailure, TaskKind};
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| {
-        let curves = demo_dvh_curves(view);
-        for roi in &mut view.rois { roi.visible[2] = false; }
-        let id = view.rois[0].id.clone();
-        view.toggle_dvh_selection(Some(&id), cx);
-        let show: Vec<_> = view.rois.iter().map(|roi| roi.visible).collect();
-        for terminal in 0..3 {
-            let stale = view.requests.start(5);
-            let ticket = view.requests.start(5);
-            view.computing_dvh = true;
-            view.dvh_batch_state = "计算中";
-            view.dvh_batch_ids = vec![id.clone()];
-            set_demo_dvh_metadata(view, 1.);
-            view.receive(Event::Curve(ticket.clone(), curves[0].clone()), cx);
-            assert!(view.curve_stats(0).is_some());
-            let metadata = view.dvh_metadata.clone();
-            view.receive(Event::Curve(stale.clone(), curves[1].clone()), cx);
-            view.receive(Event::DvhDone(stale.clone(), Ok(()), 1), cx);
-            view.receive(Event::TaskFailed(TaskKind::Dvh, stale, TaskFailure::Panicked), cx);
-            assert_eq!(view.curves, vec![curves[0].clone()]);
-            assert_eq!(view.dvh_metadata, metadata);
-            assert!(view.computing_dvh);
-            assert_eq!(view.dvh_batch_state, "计算中");
-            match terminal {
-                0 => view.cancel(cx),
-                1 => view.receive(Event::DvhDone(ticket, Err(rtview_core::CoreError::Cancelled), 1), cx),
-                _ => view.receive(Event::TaskFailed(TaskKind::Dvh, ticket, TaskFailure::Panicked), cx),
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            let curves = demo_dvh_curves(view);
+            for roi in &mut view.rois {
+                roi.visible[2] = false;
             }
-            assert_eq!(view.dvh_batch_state, if terminal < 2 { "已取消" } else { "失败" });
-            assert!(!view.computing_dvh);
-            assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
-            assert!(view.dvh_cache.borrow().stats.is_empty());
-            assert!(view.displayed_indices().is_empty());
-            assert!(view.export_snapshot().0.is_none());
-            assert!(view.rois[0].dvh_selected && !view.rois[1].dvh_selected);
-            assert_eq!(view.rois.iter().map(|roi| roi.visible).collect::<Vec<_>>(), show);
-        }
-    })).unwrap();
+            let id = view.rois[0].id.clone();
+            view.toggle_dvh_selection(Some(&id), cx);
+            let show: Vec<_> = view.rois.iter().map(|roi| roi.visible).collect();
+            for terminal in 0..3 {
+                let stale = view.requests.start(5);
+                let ticket = view.requests.start(5);
+                view.computing_dvh = true;
+                view.dvh_batch_state = "计算中";
+                view.dvh_batch_ids = vec![id.clone()];
+                set_demo_dvh_metadata(view, 1.);
+                view.receive(Event::Curve(ticket.clone(), curves[0].clone()), cx);
+                assert!(view.curve_stats(0).is_some());
+                let metadata = view.dvh_metadata.clone();
+                view.receive(Event::Curve(stale.clone(), curves[1].clone()), cx);
+                view.receive(Event::DvhDone(stale.clone(), Ok(()), 1), cx);
+                view.receive(
+                    Event::TaskFailed(TaskKind::Dvh, stale, TaskFailure::Panicked),
+                    cx,
+                );
+                assert_eq!(view.curves, vec![curves[0].clone()]);
+                assert_eq!(view.dvh_metadata, metadata);
+                assert!(view.computing_dvh);
+                assert_eq!(view.dvh_batch_state, "计算中");
+                match terminal {
+                    0 => view.cancel(cx),
+                    1 => view.receive(
+                        Event::DvhDone(ticket, Err(rtview_core::CoreError::Cancelled), 1),
+                        cx,
+                    ),
+                    _ => view.receive(
+                        Event::TaskFailed(TaskKind::Dvh, ticket, TaskFailure::Panicked),
+                        cx,
+                    ),
+                }
+                assert_eq!(
+                    view.dvh_batch_state,
+                    if terminal < 2 { "已取消" } else { "失败" }
+                );
+                assert!(!view.computing_dvh);
+                assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+                assert!(view.dvh_cache.borrow().stats.is_empty());
+                assert!(view.displayed_indices().is_empty());
+                assert!(view.export_snapshot().0.is_none());
+                assert!(view.rois[0].dvh_selected && !view.rois[1].dvh_selected);
+                assert_eq!(
+                    view.rois.iter().map(|roi| roi.visible).collect::<Vec<_>>(),
+                    show
+                );
+            }
+        })
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -2742,166 +3674,235 @@ fn dvh_ui_source_inherits_selection_by_identity_but_invalidates_results(cx: &mut
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| {
-        let selected = view.rois[0].id.clone();
-        view.rois[0].dvh_selected = true;
-        view.rois[0].visible = [true, false, true];
-        view.rois[1].visible = [false, true, false];
-        view.curves = demo_dvh_curves(view);
-        set_demo_dvh_metadata(view, 1.);
-        view.dvh_batch_ids = vec![selected.clone()];
-        view.dvh_batch_state = "计算中";
-        view.computing_dvh = true;
-        let curves = view.curves.clone();
-        let stale_dvh = view.requests.start(5);
-        let stats = view.curve_stats(0);
-        assert!(stats.is_some());
-        let mut next = super::selected_study(view.session.as_ref().unwrap(), &rtview_core::RtSelection {
-            dose_uid: Some(String::new()), ..Default::default()
-        }, &AtomicBool::new(false)).unwrap();
-        // 即使展示顺序变化，也只按完整 RoiId 继承，不按下标继承。
-        Arc::make_mut(&mut Arc::make_mut(&mut next.snapshot).rois).reverse();
-        let load = view.requests.start(0);
-        view.receive(Event::Loaded(load, Ok(next)), cx);
-        assert!(view.data.as_ref().unwrap().dose_grid.is_none());
-        assert_eq!(view.rois.iter().filter(|roi| roi.dvh_selected).map(|roi| &roi.id).collect::<Vec<_>>(), vec![&selected]);
-        assert_eq!(view.rois.iter().find(|roi| roi.id == selected).unwrap().visible, [true, false, true]);
-        assert!(!view.computing_dvh && view.curves.is_empty() && view.dvh_metadata.is_none());
-        assert!(view.dvh_cache.borrow().stats.is_empty());
-        assert!(view.dvh_batch_ids.is_empty());
-        assert_eq!(view.dvh_batch_state, "未计算");
-        view.receive(Event::Curve(stale_dvh.clone(), curves[0].clone()), cx);
-        view.receive(Event::DvhDone(stale_dvh, Ok(()), 1), cx);
-        assert!(view.curves.is_empty());
-        assert_eq!(view.dvh_batch_state, "未计算");
-        // 同结构恢复剂量时，沿用已勾选的 ROI 并自动提交新批次。
-        let next = super::selected_study(view.session.as_ref().unwrap(), &rtview_core::RtSelection::default(), &AtomicBool::new(false)).unwrap();
-        let load = view.requests.start(0);
-        view.receive(Event::Loaded(load, Ok(next)), cx);
-        assert_eq!(view.dvh_batch_ids, vec![selected]);
-        assert_eq!(view.dvh_batch_state, "失败"); // 夹具线程池已关闭。
-        // 同一 Store、相同 UID 但 STRUCT 内容变更，计算选择也必须回到默认。
-        let mut next = super::selected_study(view.session.as_ref().unwrap(), &rtview_core::RtSelection::default(), &AtomicBool::new(false)).unwrap();
-        Arc::make_mut(&mut next.snapshot).rt_content_revisions[0] = Some("ui-changed-struct".into());
-        let load = view.requests.start(0);
-        view.receive(Event::Loaded(load, Ok(next)), cx);
-        assert!(view.rois.iter().all(|roi| !roi.dvh_selected && roi.visible == [false; 3]));
-        view.rois[0].dvh_selected = true;
-        view.rois[0].visible[2] = true;
-        let load = view.requests.start(0);
-        view.receive(Event::Loaded(load, loaded(StudySession::demo(), &AtomicBool::new(false))), cx);
-        // 新 Store 即便复用 demo UID，也不继承旧来源的选择。
-        assert!(view.rois.iter().all(|roi| !roi.dvh_selected && roi.visible == [false; 3]));
-        assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
-    })).unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            let selected = view.rois[0].id.clone();
+            view.rois[0].dvh_selected = true;
+            view.rois[0].visible = [true, false, true];
+            view.rois[1].visible = [false, true, false];
+            view.curves = demo_dvh_curves(view);
+            set_demo_dvh_metadata(view, 1.);
+            view.dvh_batch_ids = vec![selected.clone()];
+            view.dvh_batch_state = "计算中";
+            view.computing_dvh = true;
+            let curves = view.curves.clone();
+            let stale_dvh = view.requests.start(5);
+            let stats = view.curve_stats(0);
+            assert!(stats.is_some());
+            let mut next = super::selected_study(
+                view.session.as_ref().unwrap(),
+                &rtview_core::RtSelection {
+                    dose_uid: Some(String::new()),
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            // 即使展示顺序变化，也只按完整 RoiId 继承，不按下标继承。
+            Arc::make_mut(&mut Arc::make_mut(&mut next.snapshot).rois).reverse();
+            let load = view.requests.start(0);
+            view.receive(Event::Loaded(load, Ok(next)), cx);
+            assert!(view.data.as_ref().unwrap().dose_grid.is_none());
+            assert_eq!(
+                view.rois
+                    .iter()
+                    .filter(|roi| roi.dvh_selected)
+                    .map(|roi| &roi.id)
+                    .collect::<Vec<_>>(),
+                vec![&selected]
+            );
+            assert_eq!(
+                view.rois
+                    .iter()
+                    .find(|roi| roi.id == selected)
+                    .unwrap()
+                    .visible,
+                [true, false, true]
+            );
+            assert!(!view.computing_dvh && view.curves.is_empty() && view.dvh_metadata.is_none());
+            assert!(view.dvh_cache.borrow().stats.is_empty());
+            assert!(view.dvh_batch_ids.is_empty());
+            assert_eq!(view.dvh_batch_state, "未计算");
+            view.receive(Event::Curve(stale_dvh.clone(), curves[0].clone()), cx);
+            view.receive(Event::DvhDone(stale_dvh, Ok(()), 1), cx);
+            assert!(view.curves.is_empty());
+            assert_eq!(view.dvh_batch_state, "未计算");
+            // 同结构恢复剂量时，沿用已勾选的 ROI 并自动提交新批次。
+            let next = super::selected_study(
+                view.session.as_ref().unwrap(),
+                &rtview_core::RtSelection::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let load = view.requests.start(0);
+            view.receive(Event::Loaded(load, Ok(next)), cx);
+            assert_eq!(view.dvh_batch_ids, vec![selected]);
+            assert_eq!(view.dvh_batch_state, "失败"); // 夹具线程池已关闭。
+            // 同一 Store、相同 UID 但 STRUCT 内容变更，计算选择也必须回到默认。
+            let mut next = super::selected_study(
+                view.session.as_ref().unwrap(),
+                &rtview_core::RtSelection::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            Arc::make_mut(&mut next.snapshot).rt_content_revisions[0] =
+                Some("ui-changed-struct".into());
+            let load = view.requests.start(0);
+            view.receive(Event::Loaded(load, Ok(next)), cx);
+            assert!(
+                view.rois
+                    .iter()
+                    .all(|roi| !roi.dvh_selected && roi.visible == [false; 3])
+            );
+            view.rois[0].dvh_selected = true;
+            view.rois[0].visible[2] = true;
+            let load = view.requests.start(0);
+            view.receive(
+                Event::Loaded(load, loaded(StudySession::demo(), &AtomicBool::new(false))),
+                cx,
+            );
+            // 新 Store 即便复用 demo UID，也不继承旧来源的选择。
+            assert!(
+                view.rois
+                    .iter()
+                    .all(|roi| !roi.dvh_selected && roi.visible == [false; 3])
+            );
+            assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
+        })
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
 fn dvh_ui_table_keeps_all_rois_and_hidden_raw_stats_by_identity(cx: &mut TestAppContext) {
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, cx| {
-        let curves = demo_dvh_curves(view);
-        // 仅第二个 ROI 有结果：表格行号与曲线下标不同，同名也不能串行。
-        view.curves = vec![curves[1].clone()];
-        view.rois[1].name = view.rois[0].name.clone();
-        view.rois[1].color = [12, 34, 56];
-        view.rois[1].visible[2] = false;
-        view.rois[0].dvh_selected = true;
-        view.dvh_batch_ids = vec![view.rois[1].id.clone()];
-        view.dvh_batch_state = "已完成";
-        set_demo_dvh_metadata(view, 1.);
-        let expected = view.curve_stats(0);
-        let rows = view.dvh_rows();
-        assert_eq!(rows.len(), view.rois.len());
-        assert_eq!(rows[0].id, view.rois[0].id);
-        assert_eq!(rows[0].name, rows[1].name);
-        assert!(rows[0].show);
-        assert!(rows[0].stats.is_none() && rows[0].coverage.is_none());
-        assert_eq!(rows[1].id, curves[1].id);
-        assert_eq!(rows[1].color, [12, 34, 56]);
-        assert!(!rows[1].show);
-        assert_eq!(rows[1].stats, expected);
-        assert_eq!(rows[1].coverage, curves[1].coverage.sampled_fraction());
-        assert!(view.displayed_indices().is_empty() && view.export_curves().is_empty());
-        assert_eq!(view.dvh_cache.borrow().stats.len(), 1);
-        let id = view.rois[1].id.clone();
-        view.toggle_roi_id(&id, 2, cx);
-        view.plot_settings.differential = true;
-        view.plot_settings.relative_dose = true;
-        view.plot_settings.relative_volume = true;
-        view.dvh_cache.get_mut().presentation_changed();
-        let shown = view.dvh_rows();
-        assert_eq!(shown.len(), rows.len());
-        assert_eq!(shown[1].stats, expected);
-        assert_eq!(shown[1].coverage, rows[1].coverage);
-        assert!(shown[1].show);
-        assert_eq!(view.curves, vec![curves[1].clone()]);
-        assert_eq!(view.export_curves().len(), 1);
-        // 部分批次的统计可审阅，但仍不得导出为完整结果。
-        view.computing_dvh = true;
-        assert_eq!(view.dvh_rows()[1].stats, expected);
-        assert!(view.export_snapshot().0.is_none());
-    })).unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            let curves = demo_dvh_curves(view);
+            // 仅第二个 ROI 有结果：表格行号与曲线下标不同，同名也不能串行。
+            view.curves = vec![curves[1].clone()];
+            view.rois[1].name = view.rois[0].name.clone();
+            view.rois[1].color = [12, 34, 56];
+            view.rois[1].visible[2] = false;
+            view.rois[0].dvh_selected = true;
+            view.dvh_batch_ids = vec![view.rois[1].id.clone()];
+            view.dvh_batch_state = "已完成";
+            set_demo_dvh_metadata(view, 1.);
+            let expected = view.curve_stats(0);
+            let rows = view.dvh_rows();
+            assert_eq!(rows.len(), view.rois.len());
+            assert_eq!(rows[0].id, view.rois[0].id);
+            assert_eq!(rows[0].name, rows[1].name);
+            assert!(rows[0].show);
+            assert!(rows[0].stats.is_none() && rows[0].coverage.is_none());
+            assert_eq!(rows[1].id, curves[1].id);
+            assert_eq!(rows[1].color, [12, 34, 56]);
+            assert!(!rows[1].show);
+            assert_eq!(rows[1].stats, expected);
+            assert_eq!(rows[1].coverage, curves[1].coverage.sampled_fraction());
+            assert!(view.displayed_indices().is_empty() && view.export_curves().is_empty());
+            assert_eq!(view.dvh_cache.borrow().stats.len(), 1);
+            let id = view.rois[1].id.clone();
+            view.toggle_roi_id(&id, 2, cx);
+            view.plot_settings.differential = true;
+            view.plot_settings.relative_dose = true;
+            view.plot_settings.relative_volume = true;
+            view.dvh_cache.get_mut().presentation_changed();
+            let shown = view.dvh_rows();
+            assert_eq!(shown.len(), rows.len());
+            assert_eq!(shown[1].stats, expected);
+            assert_eq!(shown[1].coverage, rows[1].coverage);
+            assert!(shown[1].show);
+            assert_eq!(view.curves, vec![curves[1].clone()]);
+            assert_eq!(view.export_curves().len(), 1);
+            // 部分批次的统计可审阅，但仍不得导出为完整结果。
+            view.computing_dvh = true;
+            assert_eq!(view.dvh_rows()[1].stats, expected);
+            assert!(view.export_snapshot().0.is_none());
+        })
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
 fn dvh_ui_analysis_layout_changes_preserve_batch_and_restore_defaults(cx: &mut TestAppContext) {
-    use crate::workspace::{AnalysisMode, AnalysisPane, DoseImageMode, DoseOrientation, WorkspaceTab};
+    use crate::workspace::{
+        AnalysisMode, AnalysisPane, DoseImageMode, DoseOrientation, WorkspaceTab,
+    };
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
-    cx.update_window(handle, |_, _, cx| desktop.update(cx, |view, _| {
-        view.curves = demo_dvh_curves(view);
-        set_demo_dvh_metadata(view, 1.);
-        let curves = view.curves.clone();
-        let metadata = view.dvh_metadata.clone();
-        let stats = view.curve_stats(0);
-        let (plot, _) = view.plot_series();
-        let ticket = view.requests.start(5);
-        view.workspace.select(WorkspaceTab::Dose);
-        assert_eq!(view.workspace.layout, Mode::DoseDvh);
-        for orientation in [DoseOrientation::Horizontal, DoseOrientation::Vertical] {
-            view.workspace.set_dose_orientation(orientation);
-            assert_eq!(view.workspace.dose_orientation, orientation);
-            for image_mode in [DoseImageMode::ThreeView, DoseImageMode::Axial] {
-                view.workspace.set_dose_image_mode(image_mode);
-                let expected = if image_mode == DoseImageMode::ThreeView { [true; 3] } else { [true, false, false] };
-                for compact in [false, true] {
-                    assert_eq!(view.workspace.visible_viewers(compact), (expected, false));
-                }
-                for mode in [AnalysisMode::Curves, AnalysisMode::Statistics, AnalysisMode::SideBySide] {
-                    view.workspace.set_analysis_mode(mode);
-                    assert_eq!(view.workspace.shows_dvh(), mode != AnalysisMode::Statistics);
-                    assert_eq!(view.workspace.shows_statistics(), mode != AnalysisMode::Curves);
-                    for pane in [AnalysisPane::Curves, AnalysisPane::Statistics] {
-                        view.workspace.toggle_analysis_maximized(pane);
-                        assert_eq!(view.workspace.visible_viewers(false), ([false; 3], false));
-                        assert_eq!(view.workspace.shows_dvh(), pane == AnalysisPane::Curves);
-                        assert_eq!(view.workspace.shows_statistics(), pane == AnalysisPane::Statistics);
-                        view.workspace.toggle_analysis_maximized(pane);
-                        assert_eq!(view.workspace.analysis_mode, mode);
-                        assert_eq!(view.workspace.visible_viewers(false), (expected, false));
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, _| {
+            view.curves = demo_dvh_curves(view);
+            set_demo_dvh_metadata(view, 1.);
+            let curves = view.curves.clone();
+            let metadata = view.dvh_metadata.clone();
+            let stats = view.curve_stats(0);
+            let (plot, _) = view.plot_series();
+            let ticket = view.requests.start(5);
+            view.workspace.select(WorkspaceTab::Dose);
+            assert_eq!(view.workspace.layout, Mode::DoseDvh);
+            for orientation in [DoseOrientation::Horizontal, DoseOrientation::Vertical] {
+                view.workspace.set_dose_orientation(orientation);
+                assert_eq!(view.workspace.dose_orientation, orientation);
+                for image_mode in [DoseImageMode::ThreeView, DoseImageMode::Axial] {
+                    view.workspace.set_dose_image_mode(image_mode);
+                    let expected = if image_mode == DoseImageMode::ThreeView {
+                        [true; 3]
+                    } else {
+                        [true, false, false]
+                    };
+                    for compact in [false, true] {
+                        assert_eq!(view.workspace.visible_viewers(compact), (expected, false));
+                    }
+                    for mode in [
+                        AnalysisMode::Curves,
+                        AnalysisMode::Statistics,
+                        AnalysisMode::SideBySide,
+                    ] {
+                        view.workspace.set_analysis_mode(mode);
+                        assert_eq!(view.workspace.shows_dvh(), mode != AnalysisMode::Statistics);
+                        assert_eq!(
+                            view.workspace.shows_statistics(),
+                            mode != AnalysisMode::Curves
+                        );
+                        for pane in [AnalysisPane::Curves, AnalysisPane::Statistics] {
+                            view.workspace.toggle_analysis_maximized(pane);
+                            assert_eq!(view.workspace.visible_viewers(false), ([false; 3], false));
+                            assert_eq!(view.workspace.shows_dvh(), pane == AnalysisPane::Curves);
+                            assert_eq!(
+                                view.workspace.shows_statistics(),
+                                pane == AnalysisPane::Statistics
+                            );
+                            view.workspace.toggle_analysis_maximized(pane);
+                            assert_eq!(view.workspace.analysis_mode, mode);
+                            assert_eq!(view.workspace.visible_viewers(false), (expected, false));
+                        }
                     }
                 }
             }
-        }
-        view.workspace.set_dose_orientation(DoseOrientation::Horizontal);
-        view.workspace.set_dose_image_mode(DoseImageMode::ThreeView);
-        view.workspace.set_analysis_mode(AnalysisMode::Statistics);
-        view.workspace.toggle_analysis_maximized(AnalysisPane::Statistics);
-        view.workspace.reset_layout();
-        assert_eq!(view.workspace.dose_orientation, DoseOrientation::Vertical);
-        assert_eq!(view.workspace.dose_image_mode, DoseImageMode::Axial);
-        assert_eq!(view.workspace.analysis_mode, AnalysisMode::SideBySide);
-        assert!(view.workspace.analysis_maximized.is_none());
-        assert_eq!(view.curves, curves);
-        assert_eq!(view.dvh_metadata, metadata);
-        assert_eq!(view.curve_stats(0), stats);
-        assert!(Arc::ptr_eq(&plot, &view.plot_series().0));
-        assert!(view.requests.is_current(5, &ticket));
-        assert!(!view.computing_dvh);
-    })).unwrap();
+            view.workspace
+                .set_dose_orientation(DoseOrientation::Horizontal);
+            view.workspace.set_dose_image_mode(DoseImageMode::ThreeView);
+            view.workspace.set_analysis_mode(AnalysisMode::Statistics);
+            view.workspace
+                .toggle_analysis_maximized(AnalysisPane::Statistics);
+            view.workspace.reset_layout();
+            assert_eq!(view.workspace.dose_orientation, DoseOrientation::Vertical);
+            assert_eq!(view.workspace.dose_image_mode, DoseImageMode::Axial);
+            assert_eq!(view.workspace.analysis_mode, AnalysisMode::SideBySide);
+            assert!(view.workspace.analysis_maximized.is_none());
+            assert_eq!(view.curves, curves);
+            assert_eq!(view.dvh_metadata, metadata);
+            assert_eq!(view.curve_stats(0), stats);
+            assert!(Arc::ptr_eq(&plot, &view.plot_series().0));
+            assert!(view.requests.is_current(5, &ticket));
+            assert!(!view.computing_dvh);
+        })
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -3001,7 +4002,12 @@ fn isodose_edit_changes_both_cache_keys_without_changing_gray_or_accepting_stale
                 center: view.center.to_bits(),
                 width: view.width.to_bits(),
                 levels: view.doses.percentages_key(),
-                visible_rois: view.rois.iter().filter(|roi| roi.visible[0]).map(|roi| roi.id.clone()).collect(),
+                visible_rois: view
+                    .rois
+                    .iter()
+                    .filter(|roi| roi.visible[0])
+                    .map(|roi| roi.id.clone())
+                    .collect(),
             };
             let request = SliceRequest {
                 orientation: Orientation::Axial,
@@ -3030,7 +4036,13 @@ fn isodose_edit_changes_both_cache_keys_without_changing_gray_or_accepting_stale
                 .images
                 .insert(key.clone(), frame.clone(), 1);
             view.cache.lock().unwrap().geometry.insert(
-                (key.data_revision.clone(), 0, key.index, key.levels, key.visible_rois.clone()),
+                (
+                    key.data_revision.clone(),
+                    0,
+                    key.index,
+                    key.levels,
+                    key.visible_rois.clone(),
+                ),
                 frame.geometry.clone(),
                 1,
             );
@@ -3044,7 +4056,13 @@ fn isodose_edit_changes_both_cache_keys_without_changing_gray_or_accepting_stale
                     .lock()
                     .unwrap()
                     .geometry
-                    .get(&(next_key.data_revision.clone(), 0, next_key.index, next_key.levels, next_key.visible_rois.clone()))
+                    .get(&(
+                        next_key.data_revision.clone(),
+                        0,
+                        next_key.index,
+                        next_key.levels,
+                        next_key.visible_rois.clone()
+                    ))
                     .is_none()
             );
             let after = compute_slice(

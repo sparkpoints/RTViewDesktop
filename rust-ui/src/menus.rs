@@ -6,10 +6,13 @@ use gpui_kit::{Action, AnyWindowHandle, App, Entity, Menu, MenuItem, actions};
 use crate::app::{
     CancelTasks, Chinese, ClosePatient, Desktop, DoseAxial, DoseHorizontal, DoseThreeView,
     DoseVertical, English, FitAll, FitSelected, Import, Quit, Reset, ResetLayout, RestoreLayout,
+    RevealModuleDvh, RevealModuleExport, RevealModuleIsodose, RevealModulePlan,
+    RevealModuleSpatial, RevealModuleStructures, RevealModuleWash, RevealModuleWindow,
     ToggleInspector, ToggleSidebar, View2D, View3D, ViewAxial, ViewDoseDvh, ViewDvh, WorkspaceData,
     WorkspaceDose, WorkspaceOverview, WorkspaceStructures, WorkspaceThreeD,
 };
 use crate::lang::Lang;
+use crate::modules::Module;
 use crate::workspace::{DoseImageMode, DoseOrientation, ViewerLayout, WorkspaceTab};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +61,7 @@ pub enum MenuCommand {
     CancelTasks,
     Chinese,
     English,
+    RevealModule(Module),
 }
 
 // 不注册此 action 的处理器：macOS 会用 action availability 覆盖 disabled 标记。
@@ -180,8 +184,7 @@ fn build_menus(state: MenuState) -> Vec<Menu> {
                 MenuItem::action(label("影像 + DVH", "Image + DVH"), ViewDoseDvh)
                     .checked(viewer && state.mode == ViewerLayout::DoseDvh),
             ])),
-            MenuItem::submenu(
-                Menu::new(label("剂量布局", "Dose Layout")).items(vec![
+            MenuItem::submenu(Menu::new(label("剂量布局", "Dose Layout")).items(vec![
                     item(label("上下排列", "Vertical"), DoseVertical, dose).checked(
                         dose && (state.compact
                             || state.dose_orientation == DoseOrientation::Vertical),
@@ -204,8 +207,17 @@ fn build_menus(state: MenuState) -> Vec<Menu> {
                         dose,
                     )
                     .checked(dose && state.dose_image_mode == DoseImageMode::ThreeView),
-                ]),
-            ),
+                ])),
+            MenuItem::submenu(Menu::new(label("模块", "Modules")).items(vec![
+                MenuItem::action("计划信息", RevealModulePlan),
+                MenuItem::action("结构", RevealModuleStructures),
+                MenuItem::action("等剂量", RevealModuleIsodose),
+                MenuItem::action("窗宽窗位", RevealModuleWindow),
+                MenuItem::action("DVH", RevealModuleDvh),
+                MenuItem::action("剂量叠加", RevealModuleWash),
+                MenuItem::action("导出", RevealModuleExport),
+                MenuItem::action("空间定位", RevealModuleSpatial),
+            ])),
             MenuItem::separator(),
             MenuItem::action(label("侧栏", "Sidebar"), ToggleSidebar).checked(state.sidebar_open),
             MenuItem::action(label("检查器", "Inspector"), ToggleInspector)
@@ -289,7 +301,8 @@ mod tests {
     fn unavailable_items_use_disabled_placeholder() {
         let menus = build_menus(state());
         assert_action::<DisabledMenuItem>(&menus[1].items[1], false, true);
-        for index in [7, 9] {
+        // 新增"模块"子菜单后，恢复布局/重置视图下移到 8/10（4/7 为分隔符）。
+        for index in [8, 10] {
             assert_action::<DisabledMenuItem>(&menus[2].items[index], false, true);
         }
         for index in [0, 1, 3, 4] {
@@ -298,7 +311,7 @@ mod tests {
         for item in &menus[3].items {
             assert_action::<DisabledMenuItem>(item, false, true);
         }
-        assert_action::<ResetLayout>(&menus[2].items[8], false, false);
+        assert_action::<ResetLayout>(&menus[2].items[9], false, false);
         assert_action::<View2D>(&submenu(&menus[2].items[1])[0], true, false);
     }
 
@@ -319,9 +332,9 @@ mod tests {
         assert_eq!(menus[3].name.as_ref(), "Tools");
         assert_eq!(menus[4].name.as_ref(), "Language");
         assert_action::<ClosePatient>(&menus[1].items[1], false, false);
-        assert_action::<RestoreLayout>(&menus[2].items[7], false, false);
-        assert_action::<ResetLayout>(&menus[2].items[8], false, false);
-        assert_action::<Reset>(&menus[2].items[9], false, false);
+        assert_action::<RestoreLayout>(&menus[2].items[8], false, false);
+        assert_action::<ResetLayout>(&menus[2].items[9], false, false);
+        assert_action::<Reset>(&menus[2].items[10], false, false);
         assert_action::<FitAll>(&menus[3].items[0], false, false);
         assert_action::<FitSelected>(&menus[3].items[1], false, false);
         assert_action::<CancelTasks>(&menus[3].items[2], false, false);
@@ -401,8 +414,8 @@ mod tests {
                         image == DoseImageMode::ThreeView,
                         false,
                     );
-                    assert_action::<ToggleSidebar>(&menus[2].items[4], false, false);
-                    assert_action::<ToggleInspector>(&menus[2].items[5], true, false);
+                    assert_action::<ToggleSidebar>(&menus[2].items[5], false, false);
+                    assert_action::<ToggleInspector>(&menus[2].items[6], true, false);
                 }
             }
         }

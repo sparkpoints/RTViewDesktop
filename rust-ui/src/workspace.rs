@@ -27,7 +27,18 @@ impl WorkspaceTab {
         }
     }
 
-    fn default_layout(self) -> ViewerLayout {
+    /// 偏好持久化用的稳定键名；改名会破坏旧 settings.conf 的恢复。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Structures => "structures",
+            Self::Dose => "dose",
+            Self::ThreeD => "3d",
+            Self::Data => "data",
+        }
+    }
+
+    pub fn default_layout(self) -> ViewerLayout {
         match self {
             Self::Overview | Self::Structures | Self::Data => ViewerLayout::Image,
             Self::Dose => ViewerLayout::DoseDvh,
@@ -45,10 +56,51 @@ pub enum ViewerLayout {
     DoseDvh,
 }
 
+impl ViewerLayout {
+    /// 偏好持久化用的稳定键名；改名会破坏旧 settings.conf 的恢复。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::AxialFocus => "axial_focus",
+            Self::Wireframe => "wireframe",
+            Self::Dvh => "dvh",
+            Self::DoseDvh => "dose_dvh",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "image" => Some(Self::Image),
+            "axial_focus" => Some(Self::AxialFocus),
+            "wireframe" => Some(Self::Wireframe),
+            "dvh" => Some(Self::Dvh),
+            "dose_dvh" => Some(Self::DoseDvh),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DoseOrientation {
     Vertical,
     Horizontal,
+}
+
+impl DoseOrientation {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Vertical => "vertical",
+            Self::Horizontal => "horizontal",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "vertical" => Some(Self::Vertical),
+            "horizontal" => Some(Self::Horizontal),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,11 +109,47 @@ pub enum DoseImageMode {
     ThreeView,
 }
 
+impl DoseImageMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Axial => "axial",
+            Self::ThreeView => "three_view",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "axial" => Some(Self::Axial),
+            "three_view" => Some(Self::ThreeView),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnalysisMode {
     Curves,
     Statistics,
     SideBySide,
+}
+
+impl AnalysisMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Curves => "curves",
+            Self::Statistics => "statistics",
+            Self::SideBySide => "side_by_side",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "curves" => Some(Self::Curves),
+            "statistics" => Some(Self::Statistics),
+            "side_by_side" => Some(Self::SideBySide),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,14 +174,11 @@ pub enum CompactPanel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarTab {
     DisplaySet,
-    DoseLevels,
 }
 
 impl SidebarTab {
-    pub const ALL: [(Self, &'static str, &'static str); 2] = [
-        (Self::DisplaySet, "sidebar-display", "患者"),
-        (Self::DoseLevels, "sidebar-dose", "等剂量"),
-    ];
+    pub const ALL: [(Self, &'static str, &'static str); 1] =
+        [(Self::DisplaySet, "sidebar-display", "患者")];
 }
 
 pub struct WorkspaceState {
@@ -205,10 +290,6 @@ impl WorkspaceState {
         self.tab != WorkspaceTab::Data
     }
 
-    pub fn has_dose_levels(&self) -> bool {
-        matches!(self.tab, WorkspaceTab::Overview | WorkspaceTab::Dose)
-    }
-
     pub fn visible_viewers(&self, compact: bool) -> ([bool; 3], bool) {
         if self.tab == WorkspaceTab::Data || compact && self.compact_panel.is_some() {
             return ([false; 3], false);
@@ -292,5 +373,16 @@ impl WorkspaceState {
         self.analysis_fallback = AnalysisPane::Curves;
         self.layout = self.tab.default_layout();
         self.layouts[self.tab.index()] = self.layout;
+    }
+
+    /// 全部标签页的布局快照，供偏好持久化读取。
+    pub fn layouts(&self) -> [ViewerLayout; 5] {
+        self.layouts
+    }
+
+    /// 由落盘偏好恢复各标签页布局；当前标签页立即生效。
+    pub fn set_layouts(&mut self, layouts: [ViewerLayout; 5]) {
+        self.layouts = layouts;
+        self.layout = layouts[self.tab.index()];
     }
 }

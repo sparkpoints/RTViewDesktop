@@ -4,9 +4,13 @@ mod cli;
 
 use gpui_kit::*;
 use rtview_desktop::{
-    app::{Desktop, Import, Quit, ClosePatient, Reset, View2D, View3D, ViewDvh},
-    menus,
-    settings,
+    app::{
+        ClosePatient, Desktop, Import, Quit, Reset, RevealModuleDvh, RevealModuleExport,
+        RevealModuleIsodose, RevealModulePlan, RevealModuleSpatial, RevealModuleStructures,
+        RevealModuleWash, RevealModuleWindow, ToggleInspector, ToggleSidebar, TreeClear, TreeDown,
+        TreeLeft, TreeRight, TreeSelect, TreeUp, View2D, View3D, ViewAxial, ViewDoseDvh, ViewDvh,
+    },
+    menus, settings,
 };
 use std::{
     sync::{
@@ -18,7 +22,9 @@ use std::{
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let options = match cli::parse(&args, settings::load()) {
+    // 一次读盘同时取得语言与模块面板偏好；语言缺省值交给 CLI 解析。
+    let saved_prefs = settings::load_all();
+    let options = match cli::parse(&args, saved_prefs.lang) {
         Ok(cli::Action::Help(lang)) => {
             println!("{}", cli::help(lang));
             return;
@@ -61,6 +67,27 @@ fn main() {
                 KeyBinding::new("cmd-2", View3D, None),
                 KeyBinding::new("cmd-3", ViewDvh, None),
                 KeyBinding::new("cmd-0", Reset, None),
+                // 面板开关、补齐布局切换与模块 reveal 快捷键。
+                KeyBinding::new("cmd-b", ToggleSidebar, None),
+                KeyBinding::new("cmd-i", ToggleInspector, None),
+                KeyBinding::new("cmd-4", ViewAxial, None),
+                KeyBinding::new("cmd-5", ViewDoseDvh, None),
+                KeyBinding::new("cmd-shift-1", RevealModulePlan, None),
+                KeyBinding::new("cmd-shift-2", RevealModuleStructures, None),
+                KeyBinding::new("cmd-shift-3", RevealModuleIsodose, None),
+                KeyBinding::new("cmd-shift-4", RevealModuleWindow, None),
+                KeyBinding::new("cmd-shift-5", RevealModuleDvh, None),
+                KeyBinding::new("cmd-shift-6", RevealModuleWash, None),
+                KeyBinding::new("cmd-shift-7", RevealModuleExport, None),
+                KeyBinding::new("cmd-shift-8", RevealModuleSpatial, None),
+                // 树键盘导航：仅当树容器聚焦（rtview-tree 上下文）时生效，不与输入框冲突。
+                KeyBinding::new("up", TreeUp, Some("rtview-tree")),
+                KeyBinding::new("down", TreeDown, Some("rtview-tree")),
+                KeyBinding::new("left", TreeLeft, Some("rtview-tree")),
+                KeyBinding::new("right", TreeRight, Some("rtview-tree")),
+                KeyBinding::new("enter", TreeSelect, Some("rtview-tree")),
+                KeyBinding::new("delete", TreeClear, Some("rtview-tree")),
+                KeyBinding::new("backspace", TreeClear, Some("rtview-tree")),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             let options = WindowOptions {
@@ -79,6 +106,8 @@ fn main() {
                 cx.new(|cx| {
                     let mut view = Desktop::new(window, cx, demo, folder);
                     view.set_initial_language(lang);
+                    view.set_initial_module_prefs(saved_prefs.modules);
+                    view.set_initial_workspace_prefs(saved_prefs.workspace);
                     view
                 })
             })

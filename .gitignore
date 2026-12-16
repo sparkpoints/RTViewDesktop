@@ -1,0 +1,80 @@
+# OS
+testData/
+testDatas/
+.perf/
+_test-output/
+*.trace.jsonl
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+._*
+.codex/
+.claude/
+.worktrees/
+RTViewHybridV1/
+RTViveHybridV1.tar
+.codegraph/
+01128248/
+dist/
+# Rust workspace 构建产物；根锁文件纳入版本控制
+/target/
+/rust-core/target/
+/backup/**/target/
+**/*.rs.bk
+Cargo.lock
+!/Cargo.lock
+
+# C# / .NET
+[Bb]in/
+[Oo]bj/
+*.user
+*.userosscache
+*.sln.docstates
+.vs/
+.idea/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+<patient-id>/
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.flakes/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+.venv
+venv/
+ENV/
+env/
+python_env/
+
+# Protobuf / Generated
+# If there are generated files from proto, they might be here.
+# For now, keeping it general.
+
+# Logs
+*.log
+
+# Temp files
+*.tmp
+*.temp
+.worktrees/

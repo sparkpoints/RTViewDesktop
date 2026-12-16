@@ -1,5 +1,7 @@
 use crate::lang::{Lang, strings};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rtview_core::{DicomData, RtObjectInfo};
 
@@ -18,6 +20,161 @@ impl DisplayNode {
     /// 仅聚合本节点和真实后代，不沿 PLAN/DOSE 的祖先寻找结构。
     pub fn contains_loaded_struct(&self) -> bool {
         self.loaded_struct || self.children.iter().any(Self::contains_loaded_struct)
+    }
+}
+
+/// 树模型缓存：按生成代数失效，避免每帧重建树；`build_count` 供单测统计构建次数。
+pub(crate) struct TreeModel {
+    generation: Cell<u64>,
+    cached: RefCell<Option<(u64, Arc<Vec<DisplayNode>>)>>,
+    build_count: Cell<u64>,
+}
+
+impl TreeModel {
+    pub(crate) fn new() -> Self {
+        Self {
+            generation: Cell::new(0),
+            cached: RefCell::new(None),
+            build_count: Cell::new(0),
+        }
+    }
+
+    /// 数据重载/关闭研究/语言切换时调用；缓存槽同步清空，下次 `nodes` 重建。
+    pub(crate) fn invalidate(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.cached.borrow_mut().take();
+    }
+
+    /// 返回缓存树；仅当生成代数不匹配时重建。Arc 克隆，调用方不复制树。
+    pub(crate) fn nodes(
+        &self,
+        objects: &[RtObjectInfo],
+        data: Option<&DicomData>,
+        lang: Lang,
+    ) -> Arc<Vec<DisplayNode>> {
+        let generation = self.generation.get();
+        if let Some((built, nodes)) = self.cached.borrow().as_ref() {
+            if *built == generation {
+                return nodes.clone();
+            }
+        }
+        let nodes = Arc::new(display_tree_in(objects, data, lang));
+        self.build_count.set(self.build_count.get() + 1);
+        *self.cached.borrow_mut() = Some((generation, nodes.clone()));
+        nodes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_count(&self) -> u64 {
+        self.build_count.get()
+    }
+
+    /// 当前缓存槽内容（可能为 None）；供测试断言缓存命中/失效。
+    #[cfg(test)]
+    pub(crate) fn cached(&self) -> Option<Arc<Vec<DisplayNode>>> {
+        self.cached
+            .borrow()
+            .as_ref()
+            .map(|(_, nodes)| nodes.clone())
+    }
+}
+
+/// 树行事件统一入口：鼠标点击与键盘导航聚合到这里，由 app 层单点应用。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TreeEvent {
+    /// 展开/收起给定 key 的节点（key 含 `data:` 前缀，与 display_collapsed 一致）。
+    Toggle(String),
+    /// 聚焦给定 key 的节点；对象行同时打开对象详情。
+    Activate(String),
+    /// 键盘导航（同层步进 / 层级展开收起）。
+    Move(TreeDirection),
+    /// 清除当前选择（ROI 选择与树焦点）。
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TreeDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// UID 引用链连带：与给定对象相互声明引用的对象索引集合。
+/// RTSTRUCT 连带其直接引用的计划及这些计划引用的剂量；RTPLAN 连带其引用的结构与引用它的剂量；
+/// RTDOSE 连带其引用的计划与该计划引用的结构。只按声明 UID（类型 + UID 精确匹配）跟随，
+/// 重复或缺失对象不猜测关联。
+pub(crate) fn related_object_indices(objects: &[RtObjectInfo], focused: usize) -> Vec<usize> {
+    let Some(object) = objects.get(focused) else {
+        return Vec::new();
+    };
+    let mut related = Vec::new();
+    match object.modality.as_str() {
+        "RTSTRUCT" => {
+            let mut plan_uids: Vec<&str> = Vec::new();
+            for (index, other) in objects.iter().enumerate() {
+                if other.modality == "RTPLAN"
+                    && !object.uid.is_empty()
+                    && other.ref_struct_uid == object.uid
+                {
+                    push_related(&mut related, focused, index);
+                    if !other.uid.is_empty() {
+                        plan_uids.push(other.uid.as_str());
+                    }
+                }
+            }
+            for (index, other) in objects.iter().enumerate() {
+                if other.modality == "RTDOSE" && plan_uids.contains(&other.ref_plan_uid.as_str()) {
+                    push_related(&mut related, focused, index);
+                }
+            }
+        }
+        "RTPLAN" => {
+            if !object.ref_struct_uid.is_empty() {
+                for (index, other) in objects.iter().enumerate() {
+                    if other.modality == "RTSTRUCT" && other.uid == object.ref_struct_uid {
+                        push_related(&mut related, focused, index);
+                    }
+                }
+            }
+            for (index, other) in objects.iter().enumerate() {
+                if other.modality == "RTDOSE"
+                    && !object.uid.is_empty()
+                    && other.ref_plan_uid == object.uid
+                {
+                    push_related(&mut related, focused, index);
+                }
+            }
+        }
+        "RTDOSE" => {
+            let mut plan_index = None;
+            if !object.ref_plan_uid.is_empty() {
+                for (index, other) in objects.iter().enumerate() {
+                    if other.modality == "RTPLAN" && other.uid == object.ref_plan_uid {
+                        push_related(&mut related, focused, index);
+                        plan_index = Some(index);
+                    }
+                }
+            }
+            if let Some(plan_index) = plan_index {
+                let plan = &objects[plan_index];
+                if !plan.ref_struct_uid.is_empty() {
+                    for (index, other) in objects.iter().enumerate() {
+                        if other.modality == "RTSTRUCT" && other.uid == plan.ref_struct_uid {
+                            push_related(&mut related, focused, index);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    related
+}
+
+fn push_related(related: &mut Vec<usize>, focused: usize, index: usize) {
+    if index != focused && !related.contains(&index) {
+        related.push(index);
     }
 }
 
@@ -682,5 +839,41 @@ mod tests {
         let reordered = display_tree(&objects, None);
         assert_eq!(find(&nodes, 5).key, find(&reordered, 0).key);
         assert_objects_and_keys(&reordered, objects.len());
+    }
+
+    #[test]
+    fn tree_model_caches_until_invalidated() {
+        let model = TreeModel::new();
+        let objects = vec![
+            object("RTSTRUCT", "s1", ""),
+            object("RTPLAN", "p1", "s1"),
+            object("RTDOSE", "d1", "p1"),
+        ];
+        let first = model.nodes(&objects, None, Lang::Cn);
+        let second = model.nodes(&objects, None, Lang::Cn);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(model.build_count(), 1);
+        model.invalidate();
+        let third = model.nodes(&objects, None, Lang::Cn);
+        assert_eq!(model.build_count(), 2);
+        assert!(!Arc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn related_objects_follow_declared_uid_chain() {
+        let objects = vec![
+            object("RTSTRUCT", "s1", ""),
+            object("RTPLAN", "p1", "s1"),
+            object("RTDOSE", "d1", "p1"),
+            object("RTSTRUCT", "s2", ""),
+        ];
+        // RTPLAN p1：其引用的结构 s1 + 引用它的剂量 d1。
+        assert_eq!(related_object_indices(&objects, 1), vec![0, 2]);
+        // RTSTRUCT s1：直接引用的计划 p1 + p1 引用的剂量 d1。
+        assert_eq!(related_object_indices(&objects, 0), vec![1, 2]);
+        // RTDOSE d1：其引用的计划 p1 + p1 引用的结构 s1。
+        assert_eq!(related_object_indices(&objects, 2), vec![1, 0]);
+        // 无关联结构 s2：不连带。
+        assert!(related_object_indices(&objects, 3).is_empty());
     }
 }

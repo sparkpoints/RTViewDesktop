@@ -206,6 +206,8 @@ impl Desktop {
             .collect();
         let doses = self.doses.clone();
         let selected = self.selected_roi.clone();
+        // 模块联动关注集：每帧重算，折叠即消失。
+        let focused = self.focused_rois();
         let voxel = self.voxel;
         let size = self
             .data
@@ -242,7 +244,9 @@ impl Desktop {
                             window,
                             &points,
                             draw::color(*color),
-                            if selected.as_ref() == Some(&contour.id) {
+                            if selected.as_ref() == Some(&contour.id)
+                                || focused.contains(&contour.id)
+                            {
                                 2.8
                             } else {
                                 1.5

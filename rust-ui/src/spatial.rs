@@ -269,7 +269,11 @@ mod tests {
                 4 => data.row_dir.0 = 2.,
                 5 => data.width += 1,
                 6 => data.ct_content_revision.clear(),
-                _ => data.ct_content_revision = "sha256:real-input".into(),
+                // demo() 现携带已识别的 frame uid，清空以保留"未识别空间"用例。
+                _ => {
+                    data.ct_content_revision = "sha256:real-input".into();
+                    data.frame_of_reference_uid.clear();
+                }
             }
             assert!(PatientGeometry::from_data(&data).is_err(), "{case}");
         }
