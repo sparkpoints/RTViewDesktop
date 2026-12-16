@@ -9,6 +9,7 @@ pub mod marching_squares;
 pub mod mesh_generator;
 pub mod session;
 mod revision;
+pub mod rtstruct_write;
 pub mod slice;
 
 #[cfg(test)]
@@ -19,6 +20,7 @@ pub use dicom_parser::{DicomData, DicomParser, DicomRoi, RoiContour, RtObjectInf
 pub use dvh_calculator::{compute_dvh, compute_dvh_with_backend, prepare_dvh_histograms, DvhBackend, DvhCalculator, DvhCoverage, DvhCurve, DvhHistogramInput, DvhSample};
 pub use dvh_stats::{dose_at_volume, statistics, DvhStats};
 pub use export::{export_csv, stats_to_csv};
+pub use rtstruct_write::write_rtstruct;
 pub use mesh_generator::{MeshGenerator, Wireframe};
 pub use session::{StudySession, StudyStore, StoreCacheStats};
 pub use slice::{

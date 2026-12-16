@@ -6205,7 +6205,7 @@ impl Desktop {
         find(&nodes, key).map(|node| (node.object, node.loaded_struct))
     }
 
-    /// ROI 工具栏：显示全部 / 全部隐藏 / 复制 / 删除（后两者操作内存工作副本）。
+    /// ROI 工具栏：显示全部 / 全部隐藏 / 复制 / 删除 / 导出（复制/删除操作内存工作副本；导出写回 RTSTRUCT 文件）。
     fn roi_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let disabled = self.selected_roi.is_none() || self.loading;
         let toolbar = div()
@@ -6232,6 +6232,12 @@ impl Desktop {
                     .disabled(disabled)
                     .tooltip(self.s().text("从结构中删除所选 ROI"))
                     .on_click(cx.listener(|this, _, _, cx| this.delete_selected_roi(cx))),
+            )
+            .child(
+                button("roi-export", self.s().text("导出"), false)
+                    .disabled(self.loading)
+                    .tooltip(self.s().text("将当前 ROI 结构写回为 RTSTRUCT 文件"))
+                    .on_click(cx.listener(|this, _, _, cx| this.export_structure_set(cx))),
             );
         #[cfg(test)]
         let toolbar = toolbar.test_support();
@@ -6303,6 +6309,51 @@ impl Desktop {
                 cx.notify();
             }
         }
+    }
+
+    /// 将当前 ROI 工作副本导出为 RTSTRUCT 结构集文件（ROI 编辑持久化）。
+    fn export_structure_set(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            self.status = "无研究会话，无法导出结构集".into();
+            cx.notify();
+            return;
+        };
+        self.status = "请选择结构集保存路径".into();
+        cx.notify();
+        let path = cx.prompt_for_new_path(
+            &std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            Some("struct_rtview.dcm"),
+        );
+        cx.spawn(async move |this, cx| match path.await {
+            Ok(Ok(Some(path))) => {
+                let _ = this.update(cx, |this, cx| {
+                    let outcome = {
+                        let guard = session.lock().unwrap_or_else(|error| error.into_inner());
+                        guard.export_structure_set(&path)
+                    };
+                    this.status = match outcome {
+                        Ok(()) => {
+                            Message::formatted("struct_export_done", &[path.display().to_string()])
+                        }
+                        Err(error) => Message::failure("export_failed", error),
+                    };
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = "已取消结构集导出".into();
+                    cx.notify();
+                });
+            }
+            other => {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = Message::failure("save_path_failed", format!("{:?}", other));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// 应用 session 返回的 ROI 工作副本：重建 ROI 列表、失效几何与 DVH 缓存。

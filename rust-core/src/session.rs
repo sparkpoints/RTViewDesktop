@@ -7,6 +7,7 @@ use crate::{
 use ndarray::Array3;
 use std::{
     collections::VecDeque,
+    path::Path,
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
 
@@ -203,6 +204,12 @@ impl StudySession {
         let mut rois: Vec<DicomRoi> = (*self.data.rois).clone();
         rois.remove(index);
         self.commit_roi_edit(rois)
+    }
+
+    /// 将当前工作副本的 ROI 结构集写回为 RTSTRUCT 文件（标签 "RTView"）；不修改会话。
+    pub fn export_structure_set(&self, path: &Path) -> Result<(), CoreError> {
+        let data = self.snapshot();
+        crate::rtstruct_write::write_rtstruct(&data, &data.rois, path, "RTView")
     }
 
     /// 提交 ROI 工作副本：克隆数据、替换 ROI 列表、赋新内容 revision；不入来源缓存。
