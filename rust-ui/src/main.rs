@@ -54,6 +54,9 @@ fn main() {
     }
     let smoke_success = Arc::new(AtomicBool::new(smoke_dir.is_none()));
     let success = smoke_success.clone();
+    // 冒烟模式不恢复用户工作区布局：冒烟验证数据/渲染管线，而已存布局（如 overview=dvh）
+    // 会隐藏影像视图使帧永不就绪；正常启动不受影响。
+    let is_smoke = smoke_dir.is_some();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -107,7 +110,9 @@ fn main() {
                     let mut view = Desktop::new(window, cx, demo, folder);
                     view.set_initial_language(lang);
                     view.set_initial_module_prefs(saved_prefs.modules);
-                    view.set_initial_workspace_prefs(saved_prefs.workspace);
+                    if !is_smoke {
+                        view.set_initial_workspace_prefs(saved_prefs.workspace);
+                    }
                     view
                 })
             })
