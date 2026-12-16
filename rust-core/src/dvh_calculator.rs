@@ -1,4 +1,5 @@
-use crate::{CoreError, DicomData, Rgb, RoiId, check_cancel};
+use crate::{check_cancel, CoreError, DicomData, Rgb, RoiId};
+use rayon::prelude::*;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -367,178 +368,188 @@ fn compute_local_histograms(
         inside
     };
 
-    for id in roi_ids {
+    // 跨 ROI 并行：单 ROI 内部扫描与 f32 累积顺序不变；收集后按输入顺序回调，
+    // 保持曲线顺序与“回调间检查取消”的语义。
+    let compute_one = |id: &RoiId| -> Result<Option<LocalHistogram>, CoreError> {
         check_cancel(cancel)?;
-        if let Some(roi) = data.roi(id) {
-            let mut bins = if collect_indices {
-                LocalBins::Indices(Vec::new())
-            } else {
-                LocalBins::Volumes(vec![0.0f32; bin_count])
-            };
-            let mut polygons = std::collections::BTreeMap::<usize, Vec<Polygon>>::new();
-            let ct_voxel_vol = (ct_spacing.0 * ct_spacing.1 * ct_spacing.2) as f32 / 1000.0;
+        let Some(roi) = data.roi(id) else {
+            return Ok(None);
+        };
+        let mut bins = if collect_indices {
+            LocalBins::Indices(Vec::new())
+        } else {
+            LocalBins::Volumes(vec![0.0f32; bin_count])
+        };
+        let mut polygons = std::collections::BTreeMap::<usize, Vec<Polygon>>::new();
+        let ct_voxel_vol = (ct_spacing.0 * ct_spacing.1 * ct_spacing.2) as f32 / 1000.0;
 
-            for contour in &roi.contours {
-                check_cancel(cancel)?;
-                if contour.points.len() < 9 || contour.points.len() % 3 != 0 {
-                    continue;
-                }
-                let mut poly = Vec::<(f64, f64, f64)>::new();
-                for i in (0..contour.points.len()).step_by(3) {
-                    let (c, r, s) = world_to_ct(
-                        contour.points[i] as f64,
-                        contour.points[i + 1] as f64,
-                        contour.points[i + 2] as f64,
-                    );
-                    poly.push((c, r, s));
-                }
-                let k = poly.iter().map(|p| p.2).sum::<f64>() / poly.len() as f64;
-                let k_i = k.round() as i32;
-                if k_i < 0 || k_i >= ct_slice_count as i32 {
-                    continue;
-                }
-                let k_u = k_i as usize;
-                let poly2d: Vec<(f64, f64)> = poly.iter().map(|p| (p.0, p.1)).collect();
-                let min_r = poly2d
-                    .iter()
-                    .map(|p| p.1)
-                    .fold(f64::INFINITY, f64::min)
-                    .floor()
-                    .max(0.0) as usize;
-                let max_r = poly2d
-                    .iter()
-                    .map(|p| p.1)
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    .ceil()
-                    .min((ct_rows - 1) as f64) as usize;
-                let min_c = poly2d
-                    .iter()
-                    .map(|p| p.0)
-                    .fold(f64::INFINITY, f64::min)
-                    .floor()
-                    .max(0.0) as usize;
-                let max_c = poly2d
-                    .iter()
-                    .map(|p| p.0)
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    .ceil()
-                    .min((ct_cols - 1) as f64) as usize;
-                if min_r <= max_r && min_c <= max_c {
-                    polygons.entry(k_u).or_default().push(Polygon {
-                        points: poly2d,
-                        min_r,
-                        max_r,
-                        min_c,
-                        max_c,
-                    });
-                }
-            }
-
-            let sample_dose_world = |wx: f64, wy: f64, wz: f64| -> Option<f32> {
-                let vx = wx - d_origin.0;
-                let vy = wy - d_origin.1;
-                let vz = wz - d_origin.2;
-                let dc = (vx * d_row_dir.0 + vy * d_row_dir.1 + vz * d_row_dir.2) / d_spacing.0;
-                let dr = (vx * d_col_dir.0 + vy * d_col_dir.1 + vz * d_col_dir.2) / d_spacing.1;
-                let df =
-                    (vx * d_slice_dir.0 + vy * d_slice_dir.1 + vz * d_slice_dir.2) / d_spacing.2;
-                let c0 = dc.floor() as i32;
-                let c1 = c0 + 1;
-                let r0 = dr.floor() as i32;
-                let r1 = r0 + 1;
-                let f0 = df.floor() as i32;
-                let f1 = f0 + 1;
-                if c0 < 0
-                    || r0 < 0
-                    || f0 < 0
-                    || c1 >= d_cols as i32
-                    || r1 >= d_rows as i32
-                    || f1 >= d_frames as i32
-                {
-                    return None;
-                }
-                let tc = (dc - c0 as f64) as f32;
-                let tr = (dr - r0 as f64) as f32;
-                let tf = (df - f0 as f64) as f32;
-                let v000 = dose_grid[[f0 as usize, r0 as usize, c0 as usize]];
-                let v001 = dose_grid[[f0 as usize, r0 as usize, c1 as usize]];
-                let v010 = dose_grid[[f0 as usize, r1 as usize, c0 as usize]];
-                let v011 = dose_grid[[f0 as usize, r1 as usize, c1 as usize]];
-                let v100 = dose_grid[[f1 as usize, r0 as usize, c0 as usize]];
-                let v101 = dose_grid[[f1 as usize, r0 as usize, c1 as usize]];
-                let v110 = dose_grid[[f1 as usize, r1 as usize, c0 as usize]];
-                let v111 = dose_grid[[f1 as usize, r1 as usize, c1 as usize]];
-                let c00 = v000 * (1.0 - tc) + v001 * tc;
-                let c01 = v010 * (1.0 - tc) + v011 * tc;
-                let c10 = v100 * (1.0 - tc) + v101 * tc;
-                let c11 = v110 * (1.0 - tc) + v111 * tc;
-                let c0v = c00 * (1.0 - tr) + c01 * tr;
-                let c1v = c10 * (1.0 - tr) + c11 * tr;
-                Some(c0v * (1.0 - tf) + c1v * tf)
-            };
-
-            let mut coverage = DvhCoverage::default();
-            // BTreeMap 保证 z 升序，局部行列也升序，维持 f32 histogram 累积顺序。
-            for (s, polygons) in polygons {
-                check_cancel(cancel)?;
-                let mut plane = PlaneMask::new(&polygons);
-                for polygon in &polygons {
-                    for r in polygon.min_r..=polygon.max_r {
-                        check_cancel(cancel)?;
-                        for c in polygon.min_c..=polygon.max_c {
-                            if point_in_polygon(c as f64 + 0.5, r as f64 + 0.5, &polygon.points) {
-                                let index = plane.index(r, c);
-                                plane.mask[index] = true;
-                            }
-                        }
-                    }
-                }
-                for r in plane.min_r..=plane.max_r {
-                    check_cancel(cancel)?;
-                    for c in plane.min_c..=plane.max_c {
-                        if !plane.mask[plane.index(r, c)] {
-                            continue;
-                        }
-                        coverage.masked_voxels += 1;
-                        let (wx, wy, wz) = (
-                            ct_origin.0
-                                + c as f64 * ct_spacing.0 * ct_row_dir.0
-                                + r as f64 * ct_spacing.1 * ct_col_dir.0
-                                + s as f64 * ct_spacing.2 * ct_slice_dir.0,
-                            ct_origin.1
-                                + c as f64 * ct_spacing.0 * ct_row_dir.1
-                                + r as f64 * ct_spacing.1 * ct_col_dir.1
-                                + s as f64 * ct_spacing.2 * ct_slice_dir.1,
-                            ct_origin.2
-                                + c as f64 * ct_spacing.0 * ct_row_dir.2
-                                + r as f64 * ct_spacing.1 * ct_col_dir.2
-                                + s as f64 * ct_spacing.2 * ct_slice_dir.2,
-                        );
-                        if let Some(d) = sample_dose_world(wx, wy, wz) {
-                            let bin_idx = (d / dose_step) as usize;
-                            if bin_idx < bin_count {
-                                match &mut bins {
-                                    LocalBins::Volumes(bins) => bins[bin_idx] += ct_voxel_vol,
-                                    LocalBins::Indices(indices) => indices.push(bin_idx as u32),
-                                }
-                                coverage.sampled_voxels += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
+        for contour in &roi.contours {
             check_cancel(cancel)?;
-            on_roi(LocalHistogram {
-                id: id.clone(),
-                name: roi.name.clone(),
-                color: roi.color,
-                dose_step,
-                bin_count,
-                voxel_volume: ct_voxel_vol,
-                bins,
-                coverage,
-            })?;
+            if contour.points.len() < 9 || contour.points.len() % 3 != 0 {
+                continue;
+            }
+            let mut poly = Vec::<(f64, f64, f64)>::new();
+            for i in (0..contour.points.len()).step_by(3) {
+                let (c, r, s) = world_to_ct(
+                    contour.points[i] as f64,
+                    contour.points[i + 1] as f64,
+                    contour.points[i + 2] as f64,
+                );
+                poly.push((c, r, s));
+            }
+            let k = poly.iter().map(|p| p.2).sum::<f64>() / poly.len() as f64;
+            let k_i = k.round() as i32;
+            if k_i < 0 || k_i >= ct_slice_count as i32 {
+                continue;
+            }
+            let k_u = k_i as usize;
+            let poly2d: Vec<(f64, f64)> = poly.iter().map(|p| (p.0, p.1)).collect();
+            let min_r = poly2d
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::INFINITY, f64::min)
+                .floor()
+                .max(0.0) as usize;
+            let max_r = poly2d
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::NEG_INFINITY, f64::max)
+                .ceil()
+                .min((ct_rows - 1) as f64) as usize;
+            let min_c = poly2d
+                .iter()
+                .map(|p| p.0)
+                .fold(f64::INFINITY, f64::min)
+                .floor()
+                .max(0.0) as usize;
+            let max_c = poly2d
+                .iter()
+                .map(|p| p.0)
+                .fold(f64::NEG_INFINITY, f64::max)
+                .ceil()
+                .min((ct_cols - 1) as f64) as usize;
+            if min_r <= max_r && min_c <= max_c {
+                polygons.entry(k_u).or_default().push(Polygon {
+                    points: poly2d,
+                    min_r,
+                    max_r,
+                    min_c,
+                    max_c,
+                });
+            }
+        }
+
+        let sample_dose_world = |wx: f64, wy: f64, wz: f64| -> Option<f32> {
+            let vx = wx - d_origin.0;
+            let vy = wy - d_origin.1;
+            let vz = wz - d_origin.2;
+            let dc = (vx * d_row_dir.0 + vy * d_row_dir.1 + vz * d_row_dir.2) / d_spacing.0;
+            let dr = (vx * d_col_dir.0 + vy * d_col_dir.1 + vz * d_col_dir.2) / d_spacing.1;
+            let df = (vx * d_slice_dir.0 + vy * d_slice_dir.1 + vz * d_slice_dir.2) / d_spacing.2;
+            let c0 = dc.floor() as i32;
+            let c1 = c0 + 1;
+            let r0 = dr.floor() as i32;
+            let r1 = r0 + 1;
+            let f0 = df.floor() as i32;
+            let f1 = f0 + 1;
+            if c0 < 0
+                || r0 < 0
+                || f0 < 0
+                || c1 >= d_cols as i32
+                || r1 >= d_rows as i32
+                || f1 >= d_frames as i32
+            {
+                return None;
+            }
+            let tc = (dc - c0 as f64) as f32;
+            let tr = (dr - r0 as f64) as f32;
+            let tf = (df - f0 as f64) as f32;
+            let v000 = dose_grid[[f0 as usize, r0 as usize, c0 as usize]];
+            let v001 = dose_grid[[f0 as usize, r0 as usize, c1 as usize]];
+            let v010 = dose_grid[[f0 as usize, r1 as usize, c0 as usize]];
+            let v011 = dose_grid[[f0 as usize, r1 as usize, c1 as usize]];
+            let v100 = dose_grid[[f1 as usize, r0 as usize, c0 as usize]];
+            let v101 = dose_grid[[f1 as usize, r0 as usize, c1 as usize]];
+            let v110 = dose_grid[[f1 as usize, r1 as usize, c0 as usize]];
+            let v111 = dose_grid[[f1 as usize, r1 as usize, c1 as usize]];
+            let c00 = v000 * (1.0 - tc) + v001 * tc;
+            let c01 = v010 * (1.0 - tc) + v011 * tc;
+            let c10 = v100 * (1.0 - tc) + v101 * tc;
+            let c11 = v110 * (1.0 - tc) + v111 * tc;
+            let c0v = c00 * (1.0 - tr) + c01 * tr;
+            let c1v = c10 * (1.0 - tr) + c11 * tr;
+            Some(c0v * (1.0 - tf) + c1v * tf)
+        };
+
+        let mut coverage = DvhCoverage::default();
+        // BTreeMap 保证 z 升序，局部行列也升序，维持 f32 histogram 累积顺序。
+        for (s, polygons) in polygons {
+            check_cancel(cancel)?;
+            let mut plane = PlaneMask::new(&polygons);
+            for polygon in &polygons {
+                for r in polygon.min_r..=polygon.max_r {
+                    check_cancel(cancel)?;
+                    for c in polygon.min_c..=polygon.max_c {
+                        if point_in_polygon(c as f64 + 0.5, r as f64 + 0.5, &polygon.points) {
+                            let index = plane.index(r, c);
+                            plane.mask[index] = true;
+                        }
+                    }
+                }
+            }
+            for r in plane.min_r..=plane.max_r {
+                check_cancel(cancel)?;
+                for c in plane.min_c..=plane.max_c {
+                    if !plane.mask[plane.index(r, c)] {
+                        continue;
+                    }
+                    coverage.masked_voxels += 1;
+                    let (wx, wy, wz) = (
+                        ct_origin.0
+                            + c as f64 * ct_spacing.0 * ct_row_dir.0
+                            + r as f64 * ct_spacing.1 * ct_col_dir.0
+                            + s as f64 * ct_spacing.2 * ct_slice_dir.0,
+                        ct_origin.1
+                            + c as f64 * ct_spacing.0 * ct_row_dir.1
+                            + r as f64 * ct_spacing.1 * ct_col_dir.1
+                            + s as f64 * ct_spacing.2 * ct_slice_dir.1,
+                        ct_origin.2
+                            + c as f64 * ct_spacing.0 * ct_row_dir.2
+                            + r as f64 * ct_spacing.1 * ct_col_dir.2
+                            + s as f64 * ct_spacing.2 * ct_slice_dir.2,
+                    );
+                    if let Some(d) = sample_dose_world(wx, wy, wz) {
+                        let bin_idx = (d / dose_step) as usize;
+                        if bin_idx < bin_count {
+                            match &mut bins {
+                                LocalBins::Volumes(bins) => bins[bin_idx] += ct_voxel_vol,
+                                LocalBins::Indices(indices) => indices.push(bin_idx as u32),
+                            }
+                            coverage.sampled_voxels += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        check_cancel(cancel)?;
+        Ok(Some(LocalHistogram {
+            id: id.clone(),
+            name: roi.name.clone(),
+            color: roi.color,
+            dose_step,
+            bin_count,
+            voxel_volume: ct_voxel_vol,
+            bins,
+            coverage,
+        }))
+    };
+    let results: Vec<Result<Option<LocalHistogram>, CoreError>> =
+        roi_ids.par_iter().map(|id| compute_one(id)).collect();
+    for result in results {
+        check_cancel(cancel)?;
+        if let Some(histogram) = result? {
+            on_roi(histogram)?;
         }
     }
     check_cancel(cancel)?;

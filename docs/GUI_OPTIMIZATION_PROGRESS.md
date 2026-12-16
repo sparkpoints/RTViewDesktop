@@ -10,6 +10,7 @@
 | 阶段 | 状态 | 说明 |
 |---|---|---|
 | P0 交互性能优化 | ✅ 完成（代码 + 测试全绿） | save_prefs 防抖异步化、DVH 绘图逐曲线增量缓存、曲线流渲染节流；见下「P0 已做项」 |
+| 性能优化第二批 | ✅ 完成（代码 + 测试全绿） | rayon 跨 ROI DVH 并行、worker 数自适应、3D 线框并行生成；见下「性能优化第二批已做项」 |
 | P1 右侧动态模块面板 | ✅ 完成（代码 + 测试全绿） | 见下「P1 已做项」 |
 | P2 左侧数据树增强 | ✅ 完成（代码 + 测试全绿） | 树模型缓存（引用代计数）、键盘导航、对象详情面板、引用链连带；见下「P2 已做项」 |
 | P3 主窗口/面板设置优化 | ✅ 完成（代码 + 测试全绿） | 折叠条、宽度记忆（持久化）、快捷键、WorkspaceState 统一落盘；见下「P3 已做项」 |
@@ -47,7 +48,26 @@
 2. **per_curve 失效靠 stamp + curves_reset 双保险**：显示设置（微分/相对剂量/相对体积）与 max_dose 任一变即整体重算；所有 `curves.clear()` 路径均已配对 `curves_reset`，曲线索引在批次内稳定（只追加），故 per_curve 按索引缓存安全。
 3. **节流只作用于 Curve 事件**：`suppress_curve_notify` 仅跳过末尾 `cx.notify()`，trace 标记与状态字段照常；DvhDone/cancel/TaskFailed/stale 路径不受影响。测试断言 state 而非 notify，节流对既有测试安全。
 4. **PrefsWriter 线程生命周期**：随 `Desktop` drop 退出（tx drop → 写完最后一批 → 线程返回）；`Drop` 中先 `tx = None` 再 join，避免死锁且保证退出时偏好不丢。`settings::save(lang)`（菜单切语言）仍为同步一次性写入，未改。
-5. **P0 未动**：`plot.rs`/`dvh_stats.rs` 数学、`CpuPool` 规模（3 worker）、3D 线框串行生成、2D overlay 逐帧变换——属 P1/P2 性能后续（rayon DVH 并行、worker 自适应、线框并行、overlay 屏幕空间缓存、隐藏时保留 painted_frames）。
+5. **P0 未动**：`plot.rs`/`dvh_stats.rs` 数学、2D overlay 逐帧变换——rayon DVH 并行、worker 自适应、3D 线框并行已由「性能优化第二批」完成；overlay 屏幕空间缓存与隐藏时保留 painted_frames 仍属后续。
+
+## 性能优化第二批已做项（2026-12-16，代码 + 测试全绿；rayon 并行与 worker 自适应）
+
+### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `rust-core/Cargo.toml` / `rust-ui/Cargo.toml` / `Cargo.lock` | 新增 `rayon = "1"`（锁定 1.10.0）。 |
+| `rust-core/src/dvh_calculator.rs` | `compute_local_histograms` 的 ROI 循环改为 rayon **跨 ROI 并行**：每 ROI 的掩膜/采样/histogram 计算包进 `compute_one` 闭包（单 ROI 内部扫描与 f32 累积顺序不变），`par_iter().map().collect()` 后**按输入顺序** `on_roi` 回调、回调间检查 cancel。`dvh_equivalence`（Local vs Reference 逐曲线相等、重复/缺失 id 语义）与 `cooperative_cancel`（回调内置 cancel → 恰好回调 1 次）保护。 |
+| `rust-ui/src/app.rs` | ① `default_worker_count()`：`available_parallelism` 核数-1 钳制 1..=6，失败回退 3；`CpuPool::new(10, …)` 改用之。② `request_projection`：未缓存 ROI 的线框生成改 rayon 并行（`par_iter` + `Result<HashMap>` collect 短路取消），输出保持 ids 顺序，ROI 缺失跳过语义不变。 |
+
+### 性能第二批关键决策记录（接手勿回退）
+
+1. **只跨 ROI 并行**：单 ROI 内 f32 histogram 累积顺序必须不变（`dvh_equivalence` 对照 Reference），不做 ROI 内并行。
+2. **回调顺序与取消语义保留**：收集后按输入顺序回调、回调间 `check_cancel`——`cooperative_cancel_cpu_operations_and_per_roi_callback`（回调内 cancel → received==1）与 dvh_equivalence 的重复/缺失 id 用例均通过。
+3. **行为变化**：DVH 曲线由“计算中逐条流式送达”变为“全部计算完成后一次性按序送达”（配合 P0-2/P0-3，渲染成本已降至一次最终重绘）；计算期间取消不再送达部分曲线（UI 侧 cancel 本就会清空）。
+4. **worker 自适应**：测试均显式 `CpuPool::new(7, 1)` 等，不受 `default_worker_count` 影响；生产/冒烟按机器核数。
+5. **rayon 全局池**：DVH（core）与线框（ui）共享 rayon 全局池（惰性、核数线程）；CpuPool worker 仅作驱动，无嵌套死锁。
+6. `prepare_dvh_histograms`（RT-011 实验路径）同享并行：Indices 变体全量驻留内存至回调结束（默认 Volumes 路径每 ROI 仅 bin_count×4B，可忽略）。
 
 ## P1 已做项（全部可编译）
 
@@ -200,7 +220,7 @@ cargo test -p rtview-desktop --locked 2>&1 | grep -E "test result|FAILED"
 ```
 
 **下一步（P0–P5 已完成）**：
-1. （可选）**性能 P1/P2 后续**：rayon DVH 多 ROI 并行（rust-core 加 rayon，`dvh_equivalence` 保护）、worker 3 → min(cores-1, 6)、3D 线框 rayon/渐进生成、2D overlay 屏幕空间缓存、隐藏视图保留 painted_frames。
+1. （可选）**性能后续**：2D overlay 屏幕空间缓存、隐藏视图保留 painted_frames（当前隐藏即清空，重新显示需重绘）。
 2. （可选）**文件级导入进度**：需 rust-core 解析器插桩（见「P4 关键决策记录」第 3 条）。
 3. （可选）**患者列表增强**：拖拽排序、per-patient ROI 显示状态保留（当前切换患者时 ROI 显示状态重置，与跨研究语义一致）。
 4. （可选）**ROI 编辑持久化**：当前复制/删除仅内存工作副本，切换 RT 即丢弃；如需落盘需扩展 session 写回 RTSTRUCT（与 SFRT 写回路径合并评估）。

@@ -30,6 +30,7 @@ use gpui_kit::component::{
 #[cfg(test)]
 use gpui_kit::test::TestSupportExt;
 use gpui_kit::*;
+use rayon::prelude::*;
 use rtview_core::{
     CoreError, DicomData, DvhCurve, MeshGenerator, Orientation, RoiId, RtObjectInfo, RtSelection,
     SliceRequest, SliceResult, StudySession, Wireframe, compute_dvh, compute_slice, export_csv,
@@ -54,6 +55,13 @@ const AXES: [usize; 3] = [2, 1, 0];
 
 /// DVH 曲线流渲染通知的最大频率：批量计算期间按 100ms 节流，避免逐曲线全量重算绘图。
 const CURVE_NOTIFY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 后台 worker 线程数：随可用并行度自适应（核数-1，钳制 1..=6）；不可用时回退 3。
+fn default_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get().saturating_sub(1).clamp(1, 6))
+        .unwrap_or(3)
+}
 
 #[path = "slice_view.rs"]
 mod slice_view;
@@ -1304,7 +1312,7 @@ impl Desktop {
         let mut this = Self {
             focus,
             window: window.window_handle(),
-            pool: CpuPool::new(10, 3),
+            pool: CpuPool::new(10, default_worker_count()),
             requests: RequestTracker::with_trace(10, TraceRecorder::from_env()),
             tx,
             prefs_writer: if cfg!(test) {
@@ -2592,29 +2600,46 @@ impl Desktop {
                 let mut projected = Vec::new();
                 let mut mesh_bounds = HashMap::new();
                 if let Some(bbox) = bbox {
-                    for id in ids {
-                        if ticket.cancel.load(Ordering::Relaxed) {
-                            return Err(CoreError::Cancelled);
-                        }
-                        let mesh = match meshes.get(&id) {
-                            Some(mesh) => mesh.clone(),
-                            None => {
-                                let Some(roi) = data.roi(&id) else {
-                                    continue;
+                    // 未缓存 ROI 的线框生成跨 ROI 并行；输出保持 ids 顺序。
+                    let generated: HashMap<RoiId, Option<(Arc<Wireframe>, Option<BoundingBox>)>> =
+                        ids.par_iter()
+                            .filter(|id| !meshes.contains_key(*id))
+                            .map(|id| {
+                                if ticket.cancel.load(Ordering::Relaxed) {
+                                    return Err(CoreError::Cancelled);
+                                }
+                                let Some(roi) = data.roi(id) else {
+                                    return Ok((id.clone(), None));
                                 };
                                 let mesh = Arc::new(MeshGenerator::new().generate_with_cancel(
                                     roi,
                                     1.,
                                     &ticket.cancel,
                                 )?);
-                                if let Some(bounds) = BoundingBox::from_vertices(&mesh.vertices) {
-                                    mesh_bounds.insert(id.clone(), bounds);
+                                let bounds = BoundingBox::from_vertices(&mesh.vertices);
+                                Ok((id.clone(), Some((mesh, bounds))))
+                            })
+                            .collect::<Result<HashMap<_, _>, CoreError>>()?;
+                    for id in &ids {
+                        let mesh = match meshes.get(id) {
+                            Some(mesh) => mesh.clone(),
+                            None => match generated.get(id).and_then(|entry| entry.as_ref()) {
+                                Some((mesh, bounds)) => {
+                                    if let Some(bounds) = bounds {
+                                        mesh_bounds.insert(id.clone(), *bounds);
+                                    }
+                                    mesh.clone()
                                 }
-                                mesh
-                            }
+                                // ROI 缺失：跳过（保持原语义）。
+                                None => continue,
+                            },
                         };
                         let vertices = camera.projection_with_bbox(&mesh.vertices, bounds, bbox);
-                        projected.push(Projected { id, mesh, vertices });
+                        projected.push(Projected {
+                            id: id.clone(),
+                            mesh,
+                            vertices,
+                        });
                     }
                 }
                 if ticket.cancel.load(Ordering::Relaxed) {
