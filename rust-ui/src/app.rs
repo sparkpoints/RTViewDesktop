@@ -552,7 +552,8 @@ enum Event {
     ),
     Wash(usize, RequestTicket, Result<Arc<WashFrame>, CoreError>),
     Projection(RequestTicket, Result<ProjectionResult, CoreError>),
-    Curve(RequestTicket, DvhCurve),
+    /// 第三字段为曲线提交时的数据版本（content_revision），用于落地过期校验（P4-2）。
+    Curve(RequestTicket, DvhCurve, String),
     DvhDone(RequestTicket, Result<(), CoreError>, u128),
     Exported(RequestTrace, Result<PathBuf, Message>),
     ExportRecovered(RequestTrace, Result<String, Message>),
@@ -565,7 +566,7 @@ fn send_result(sender: &async_channel::Sender<Event>, event: Event) {
         | Event::Slice(_, ticket, _, _)
         | Event::Wash(_, ticket, _)
         | Event::Projection(ticket, _)
-        | Event::Curve(ticket, _)
+        | Event::Curve(ticket, _, _)
         | Event::DvhDone(ticket, _, _) => ticket.trace.clone(),
         Event::Exported(trace, _) | Event::ExportRecovered(trace, _) => trace.clone(),
     };
@@ -666,6 +667,8 @@ pub struct Desktop {
     tracker: Option<plot::NearestPoint>,
     last_pointer: Option<[f32; 2]>,
     loading: bool,
+    /// P4-1：导入队列——加载期间确认的目录，当前加载结束后按序处理。
+    pending_loads: Vec<String>,
     computing_dvh: bool,
     exporting: bool,
     uploaded_images: Rc<RefCell<HashMap<ImageId, UploadedImage>>>,
@@ -1040,6 +1043,7 @@ impl Desktop {
         self.plot_bounds = [0.; 4];
         self.last_pointer = None;
         self.loading = false;
+        self.pending_loads.clear();
         let retired: Vec<_> = self
             .uploaded_images
             .borrow_mut()
@@ -1243,6 +1247,7 @@ impl Desktop {
             tracker: None,
             last_pointer: None,
             loading: false,
+            pending_loads: Vec::new(),
             computing_dvh: false,
             exporting: false,
             uploaded_images: Rc::new(RefCell::new(HashMap::new())),
@@ -1313,6 +1318,40 @@ impl Desktop {
         });
         cx.notify();
     }
+    /// P4-1 导入确认入口：加载中入队（串行，当前加载结束后按序处理），否则立即开始。
+    fn request_load(&mut self, folder: String, cx: &mut Context<Self>) {
+        if self.loading {
+            self.pending_loads.push(folder);
+            let count = self.pending_loads.len();
+            self.status = Message::new(
+                format!("导入已排队（{} 个等待）", count),
+                format!("Import queued ({} pending)", count),
+            );
+        } else {
+            self.load_folder(folder, cx);
+        }
+        cx.notify();
+    }
+
+    /// 取出队列中的下一个导入；队列为空返回 None。
+    fn dequeue_load(&mut self) -> Option<String> {
+        if self.pending_loads.is_empty() {
+            None
+        } else {
+            Some(self.pending_loads.remove(0))
+        }
+    }
+
+    /// P4-2：结果携带的数据版本（Slice/Wash 帧与 DVH 曲线在提交时携带）。
+    fn result_revision<'a>(&self, event: &'a Event) -> Option<&'a str> {
+        match event {
+            Event::Slice(_, _, Ok(frame), _) => Some(frame.key.data_revision.as_str()),
+            Event::Wash(_, _, Ok(frame)) => Some(frame.key.data_revision.as_str()),
+            Event::Curve(_, _, revision) => Some(revision.as_str()),
+            _ => None,
+        }
+    }
+
     fn import(&mut self, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -1324,7 +1363,7 @@ impl Desktop {
             Ok(Ok(Some(paths))) => {
                 if let Some(path) = paths.first() {
                     let folder = path.to_string_lossy().into_owned();
-                    let _ = this.update(cx, |this, cx| this.load_folder(folder, cx));
+                    let _ = this.update(cx, |this, cx| this.request_load(folder, cx));
                 }
             }
             Ok(Ok(None)) => {}
@@ -1416,6 +1455,27 @@ impl Desktop {
     }
 
     fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
+        // P4-2 数据版本过期：长任务结果（切片/色洗/DVH 曲线）携带提交时的数据版本，
+        // 与当前数据（研究切换/RT 对象切换/患者关闭）不一致即视为过期，静默丢弃。
+        if let Some(revision) = self.result_revision(&event) {
+            if !self
+                .data
+                .as_ref()
+                .is_some_and(|data| data.content_revision == revision)
+            {
+                match &event {
+                    Event::Slice(_, ticket, _, _)
+                    | Event::Wash(_, ticket, _)
+                    | Event::Curve(ticket, _, _) => {
+                        ticket.trace.mark(Stage::StaleResult);
+                        ticket.trace.finish(Outcome::Stale);
+                    }
+                    _ => {}
+                }
+                cx.notify();
+                return;
+            }
+        }
         let (trace, outcome) = match &event {
             Event::TaskFailed(kind, ticket, failure) => {
                 self.observe_result(kind.lane(), ticket, Some(failure.outcome()))
@@ -1432,7 +1492,7 @@ impl Desktop {
             Event::Projection(ticket, result) => {
                 self.observe_result(4, ticket, Some(result_outcome(result)))
             }
-            Event::Curve(ticket, _) => self.observe_result(5, ticket, None),
+            Event::Curve(ticket, _, _) => self.observe_result(5, ticket, None),
             Event::DvhDone(ticket, result, _) => {
                 self.observe_result(5, ticket, Some(result_outcome(result)))
             }
@@ -1465,9 +1525,14 @@ impl Desktop {
                 if self.requests.is_current(kind.lane(), &ticket) =>
             {
                 self.task_failed(kind, &ticket, failure);
-                if matches!(kind, TaskKind::Load) && matches!(failure, TaskFailure::Panicked) {
-                    self.request_slices();
-                    self.request_projection();
+                if matches!(kind, TaskKind::Load) {
+                    // P4-1：加载被拒绝/异常时继续处理队列中的下一个导入。
+                    if let Some(next) = self.dequeue_load() {
+                        self.load_folder(next, cx);
+                    } else if matches!(failure, TaskFailure::Panicked) {
+                        self.request_slices();
+                        self.request_projection();
+                    }
                 }
             }
             Event::Loaded(ticket, result) if self.requests.is_current(0, &ticket) => {
@@ -1578,21 +1643,34 @@ impl Desktop {
                         self.update_spatial_focus();
                         self.camera.reset();
                         self.status = "数据已加载 · 三视图滚轮翻片，点击联动十字线".into();
-                        self.request_slices();
-                        self.request_projection();
-                        if self.rois.iter().any(|roi| roi.dvh_selected)
-                            && self
-                                .data
-                                .as_ref()
-                                .is_some_and(|data| data.dose_grid.is_some())
-                        {
-                            self.compute_dvh(cx);
+                        // P4-1：导入队列非空时跳过当前研究的切片/线框请求，直接开始下一次加载。
+                        if let Some(next) = self.dequeue_load() {
+                            self.load_folder(next, cx);
+                        } else {
+                            self.request_slices();
+                            self.request_projection();
+                            if self.rois.iter().any(|roi| roi.dvh_selected)
+                                && self
+                                    .data
+                                    .as_ref()
+                                    .is_some_and(|data| data.dose_grid.is_some())
+                            {
+                                self.compute_dvh(cx);
+                            }
                         }
                     }
                     Err(error) => {
-                        self.status = Message::failure("load_failed", format!("{}", error));
-                        self.request_slices();
-                        self.request_projection();
+                        // 用户主动取消不视为失败（cancel() 已设置状态）。
+                        if !matches!(error, CoreError::Cancelled) {
+                            self.status = Message::failure("load_failed", format!("{}", error));
+                        }
+                        // P4-1：加载失败/取消后继续处理队列中的下一个导入。
+                        if let Some(next) = self.dequeue_load() {
+                            self.load_folder(next, cx);
+                        } else {
+                            self.request_slices();
+                            self.request_projection();
+                        }
                     }
                 }
             }
@@ -1650,7 +1728,7 @@ impl Desktop {
                     }
                 }
             }
-            Event::Curve(ticket, curve) if self.requests.is_current(5, &ticket) => {
+            Event::Curve(ticket, curve, _) if self.requests.is_current(5, &ticket) => {
                 let visible = self
                     .rois
                     .iter()
@@ -2120,6 +2198,8 @@ impl Desktop {
             dose_disabled: self.selection.dose_uid.as_deref() == Some(""),
         };
         let tx = self.tx.clone();
+        // P4-2：曲线携带批次提交时的数据版本，用于落地过期校验。
+        let revision = data.content_revision.clone();
         self.curves.clear();
         self.dvh_metadata = Some(metadata);
         self.dvh_batch_ids = ids.clone();
@@ -2131,7 +2211,7 @@ impl Desktop {
         self.submit_task(TaskKind::Dvh, ticket.clone(), move || {
             let start = Instant::now();
             let result = compute_dvh(&data, &ids, step, &ticket.cancel, |curve| {
-                send_result(&tx, Event::Curve(ticket.clone(), curve));
+                send_result(&tx, Event::Curve(ticket.clone(), curve, revision.clone()));
             });
             ticket.trace.mark(Stage::ComputeDone);
             send_result(
@@ -2142,6 +2222,8 @@ impl Desktop {
         cx.notify();
     }
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        // P4-1：取消同时清空导入队列。
+        self.pending_loads.clear();
         self.requests.cancel_all();
         if self.computing_dvh {
             self.dvh_batch_state = "已取消";
@@ -2157,6 +2239,40 @@ impl Desktop {
         self.request_projection();
         cx.notify();
     }
+
+    /// 状态栏任务指示：导入队列计数、DVH 批次进度条、取消按钮（P4-1）。
+    fn task_indicators(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut indicators = div().flex().items_center().gap_2();
+        if !self.pending_loads.is_empty() {
+            indicators = indicators.child(
+                div()
+                    .id("load-queue")
+                    .text_color(rgb(0x8fa3bf))
+                    .child(format!("⏳ 已排队 {}", self.pending_loads.len())),
+            );
+        }
+        if self.computing_dvh && !self.dvh_batch_ids.is_empty() {
+            let fraction =
+                (self.curves.len() as f32 / self.dvh_batch_ids.len() as f32).clamp(0., 1.);
+            indicators = indicators.child(
+                div()
+                    .id("dvh-progress")
+                    .w(px(56.))
+                    .h_1()
+                    .bg(rgb(0x3a4656))
+                    .child(div().h_1().w(px(56. * fraction)).bg(rgb(0x4f8ef7))),
+            );
+        }
+        if self.loading || !self.pending_loads.is_empty() || self.computing_dvh {
+            indicators = indicators.child(
+                button("task-cancel", self.s().text("取消"), false)
+                    .tooltip(self.s().text("取消后台任务并清空导入队列"))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+            );
+        }
+        indicators
+    }
+
     fn visible_bbox(&self) -> Option<BoundingBox> {
         self.rois
             .iter()
@@ -6801,6 +6917,7 @@ impl Render for Desktop {
                     .text_xs()
                     .bg(rgb(0x252d39))
                     .child(self.status.render(self.lang).to_owned())
+                    .child(self.task_indicators(cx))
                     .child(
                         self.s().format(
                             "dvh_counts",

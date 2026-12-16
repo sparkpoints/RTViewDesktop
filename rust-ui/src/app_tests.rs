@@ -245,7 +245,14 @@ fn close_patient_retires_study_and_rejects_every_stale_lane(cx: &mut TestAppCont
                 ),
                 cx,
             );
-            view.receive(Event::Curve(tickets[5].clone(), curves.remove(0)), cx);
+            view.receive(
+                Event::Curve(
+                    tickets[5].clone(),
+                    curves.remove(0),
+                    data.content_revision.clone(),
+                ),
+                cx,
+            );
             view.receive(Event::DvhDone(tickets[5].clone(), Ok(()), 0), cx);
             view.receive(
                 Event::TaskFailed(TaskKind::Load, tickets[0].clone(), TaskFailure::Panicked),
@@ -268,6 +275,127 @@ fn close_patient_retires_study_and_rejects_every_stale_lane(cx: &mut TestAppCont
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("demo").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn import_queue_and_stale_data_versions_are_handled(cx: &mut TestAppContext) {
+    use super::{ImageKey, SliceFrame, WashFrame, WashKey};
+    use std::sync::Arc;
+    let (handle, desktop) = setup(cx);
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            // P4-1：加载中入队，按序处理。
+            view.loading = true;
+            view.request_load("folder-b".into(), cx);
+            view.request_load("folder-c".into(), cx);
+            assert_eq!(view.pending_loads.len(), 2);
+            assert_eq!(view.pending_loads[0], "folder-b");
+            assert_eq!(view.pending_loads[1], "folder-c");
+            // 当前加载完成 → 出队下一个（线程池已关闭，加载立即被拒绝，队列保留其余）。
+            let ticket = view.requests.start(0);
+            view.receive(
+                Event::Loaded(
+                    ticket,
+                    loaded(StudySession::demo(), &AtomicBool::new(false)),
+                ),
+                cx,
+            );
+            assert_eq!(view.pending_loads.len(), 1);
+            assert_eq!(view.pending_loads[0], "folder-c");
+            // 取消清空队列。
+            view.cancel(cx);
+            assert!(view.pending_loads.is_empty());
+            // 非加载状态导入立即开始，不入队。
+            view.request_load("folder-d".into(), cx);
+            assert!(view.pending_loads.is_empty() && !view.loading);
+
+            // P4-2：数据版本不一致的结果静默丢弃（即使票据当前）。
+            let revision = view.data.as_ref().unwrap().content_revision.clone();
+            let key = view.slice_key(0).unwrap();
+            let geometry = Arc::new(
+                rtview_core::compute_slice(
+                    view.data.as_ref().unwrap(),
+                    &rtview_core::SliceRequest {
+                        orientation: rtview_core::Orientation::Axial,
+                        slice_index: view.voxel[2],
+                        window_center: view.center,
+                        window_width: view.width,
+                        visible_rois: vec![],
+                        dose_percentages: vec![],
+                    },
+                    &AtomicBool::new(false),
+                )
+                .unwrap(),
+            );
+            let valid = Arc::new(SliceFrame {
+                image: Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
+                    image::RgbaImage::new(1, 1),
+                )])),
+                geometry: geometry.clone(),
+                key: key.clone(),
+            });
+            view.frames[0] = Some(valid.clone());
+            let stale_frame = Arc::new(SliceFrame {
+                image: Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
+                    image::RgbaImage::new(1, 1),
+                )])),
+                geometry,
+                key: ImageKey {
+                    data_revision: "stale-revision".into(),
+                    ..key
+                },
+            });
+            let slice_ticket = view.requests.start(1);
+            view.receive(Event::Slice(0, slice_ticket, Ok(stale_frame), 0), cx);
+            assert!(Arc::ptr_eq(view.frames[0].as_ref().unwrap(), &valid));
+            // 色洗：版本不一致丢弃。
+            let valid_wash = Arc::new(WashFrame {
+                key: WashKey {
+                    data_revision: revision.clone(),
+                    axis: 0,
+                    index: 0,
+                    levels: [0; 7],
+                    visible: [false; 7],
+                },
+                image: Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
+                    image::RgbaImage::new(1, 1),
+                )])),
+            });
+            view.wash_frames[0] = Some(valid_wash.clone());
+            let stale_wash = Arc::new(WashFrame {
+                key: WashKey {
+                    data_revision: "stale-revision".into(),
+                    ..valid_wash.key.clone()
+                },
+                image: Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
+                    image::RgbaImage::new(1, 1),
+                )])),
+            });
+            let wash_ticket = view.requests.start(7);
+            view.receive(Event::Wash(0, wash_ticket, Ok(stale_wash)), cx);
+            assert!(Arc::ptr_eq(
+                view.wash_frames[0].as_ref().unwrap(),
+                &valid_wash
+            ));
+            // DVH 曲线：版本不一致丢弃，一致时接受。
+            let curves = demo_dvh_curves(view);
+            let dvh_ticket = view.requests.start(5);
+            view.computing_dvh = true;
+            view.receive(
+                Event::Curve(
+                    dvh_ticket.clone(),
+                    curves[0].clone(),
+                    "stale-revision".into(),
+                ),
+                cx,
+            );
+            assert!(view.curves.is_empty());
+            view.receive(Event::Curve(dvh_ticket, curves[0].clone(), revision), cx);
+            assert_eq!(view.curves, vec![curves[0].clone()]);
+        })
     })
     .unwrap();
 }
@@ -394,6 +522,7 @@ fn trace_dvh_first_curve_is_once_and_done_controls_terminal(cx: &mut TestAppCont
         desktop.update(cx, |view, cx| {
             view.requests = RequestTracker::with_trace(6, TraceRecorder::open(&path, 100).unwrap());
             let data = view.data.as_ref().unwrap();
+            let revision = data.content_revision.clone();
             let ids: Vec<_> = view.rois.iter().map(|r| r.id.clone()).collect();
             let mut curves = Vec::new();
             compute_dvh(data, &ids, 1., &AtomicBool::new(false), |curve| {
@@ -401,8 +530,14 @@ fn trace_dvh_first_curve_is_once_and_done_controls_terminal(cx: &mut TestAppCont
             })
             .unwrap();
             let ticket = view.requests.start(5);
-            view.receive(Event::Curve(ticket.clone(), curves[0].clone()), cx);
-            view.receive(Event::Curve(ticket.clone(), curves[1].clone()), cx);
+            view.receive(
+                Event::Curve(ticket.clone(), curves[0].clone(), revision.clone()),
+                cx,
+            );
+            view.receive(
+                Event::Curve(ticket.clone(), curves[1].clone(), revision),
+                cx,
+            );
             assert_eq!(view.curves.len(), 2);
             view.receive(Event::DvhDone(ticket, Ok(()), 0), cx);
             let failed = view.requests.start(5);
@@ -2735,7 +2870,10 @@ fn stale_generation_cannot_replace_loaded_study_or_append_dvh(cx: &mut TestAppCo
             .unwrap();
             view.invalidate(false);
             view.receive(Event::Loaded(old_ticket, Ok(stale)), cx);
-            view.receive(Event::Curve(old_dvh, curves.remove(0)), cx);
+            view.receive(
+                Event::Curve(old_dvh, curves.remove(0), previous.content_revision.clone()),
+                cx,
+            );
             assert!(std::sync::Arc::ptr_eq(
                 &previous,
                 view.data.as_ref().unwrap()
@@ -3449,7 +3587,8 @@ fn dvh_ui_calculation_selection_auto_submits_by_stable_identity(cx: &mut TestApp
             assert!(ticket.cancel.load(std::sync::atomic::Ordering::Relaxed));
             assert!(view.curves.is_empty() && view.dvh_metadata.is_none());
             assert!(view.dvh_cache.borrow().stats.is_empty());
-            view.receive(Event::Curve(ticket.clone(), stale_curve), cx);
+            let revision = view.data.as_ref().unwrap().content_revision.clone();
+            view.receive(Event::Curve(ticket.clone(), stale_curve, revision), cx);
             view.receive(Event::DvhDone(ticket, Ok(()), 1), cx);
             assert!(view.curves.is_empty());
             assert_eq!(view.dvh_batch_state, "失败");
@@ -3580,7 +3719,11 @@ fn dvh_ui_running_batch_accepts_hidden_results_before_step_is_confirmed(cx: &mut
             assert_eq!(view.dvh_metadata, metadata);
             let hidden_members = view.displayed_indices();
             let (hidden_plot, _) = view.plot_series();
-            view.receive(Event::Curve(ticket.clone(), curves[0].clone()), cx);
+            let revision = view.data.as_ref().unwrap().content_revision.clone();
+            view.receive(
+                Event::Curve(ticket.clone(), curves[0].clone(), revision),
+                cx,
+            );
             assert_eq!(view.curves, vec![curves[0].clone()]);
             assert!(!view.rois[0].visible[2] && view.rois[0].dvh_selected);
             assert!(Arc::ptr_eq(&hidden_members, &view.displayed_indices()));
@@ -3618,6 +3761,7 @@ fn dvh_ui_cancel_failure_and_stale_callbacks_preserve_retry_selection(cx: &mut T
             let id = view.rois[0].id.clone();
             view.toggle_dvh_selection(Some(&id), cx);
             let show: Vec<_> = view.rois.iter().map(|roi| roi.visible).collect();
+            let revision = view.data.as_ref().unwrap().content_revision.clone();
             for terminal in 0..3 {
                 let stale = view.requests.start(5);
                 let ticket = view.requests.start(5);
@@ -3625,10 +3769,16 @@ fn dvh_ui_cancel_failure_and_stale_callbacks_preserve_retry_selection(cx: &mut T
                 view.dvh_batch_state = "计算中";
                 view.dvh_batch_ids = vec![id.clone()];
                 set_demo_dvh_metadata(view, 1.);
-                view.receive(Event::Curve(ticket.clone(), curves[0].clone()), cx);
+                view.receive(
+                    Event::Curve(ticket.clone(), curves[0].clone(), revision.clone()),
+                    cx,
+                );
                 assert!(view.curve_stats(0).is_some());
                 let metadata = view.dvh_metadata.clone();
-                view.receive(Event::Curve(stale.clone(), curves[1].clone()), cx);
+                view.receive(
+                    Event::Curve(stale.clone(), curves[1].clone(), revision.clone()),
+                    cx,
+                );
                 view.receive(Event::DvhDone(stale.clone(), Ok(()), 1), cx);
                 view.receive(
                     Event::TaskFailed(TaskKind::Dvh, stale, TaskFailure::Panicked),
@@ -3723,7 +3873,11 @@ fn dvh_ui_source_inherits_selection_by_identity_but_invalidates_results(cx: &mut
             assert!(view.dvh_cache.borrow().stats.is_empty());
             assert!(view.dvh_batch_ids.is_empty());
             assert_eq!(view.dvh_batch_state, "未计算");
-            view.receive(Event::Curve(stale_dvh.clone(), curves[0].clone()), cx);
+            let revision = view.data.as_ref().unwrap().content_revision.clone();
+            view.receive(
+                Event::Curve(stale_dvh.clone(), curves[0].clone(), revision),
+                cx,
+            );
             view.receive(Event::DvhDone(stale_dvh, Ok(()), 1), cx);
             assert!(view.curves.is_empty());
             assert_eq!(view.dvh_batch_state, "未计算");

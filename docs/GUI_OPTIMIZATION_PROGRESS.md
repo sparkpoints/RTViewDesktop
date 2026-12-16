@@ -12,13 +12,13 @@
 | P1 右侧动态模块面板 | ✅ 完成（代码 + 测试全绿） | 见下「P1 已做项」 |
 | P2 左侧数据树增强 | ✅ 完成（代码 + 测试全绿） | 树模型缓存（引用代计数）、键盘导航、对象详情面板、引用链连带；见下「P2 已做项」 |
 | P3 主窗口/面板设置优化 | ✅ 完成（代码 + 测试全绿） | 折叠条、宽度记忆（持久化）、快捷键、WorkspaceState 统一落盘；见下「P3 已做项」 |
-| P4 数据管理增强 | ⬜ 未开始 | 导入队列/过期校验/多患者 |
+| P4 数据管理增强 | ✅ 完成（P4-1/P4-2 代码 + 测试全绿） | 导入队列与进度、加载结果过期校验；多患者列表按 PLAN 独立排期；见下「P4 已做项」 |
 
 ## 当前状态（2026-12-16）
 
 - **编译：通过**，无新增警告。
   `cargo check -p rtview-desktop --locked` → Finished，零警告（仅 `block v0.1.6` 的 future-incompat 提示，与本项目无关）。
-- **测试：全绿（179 + 5 通过 / 0 失败 / 1 ignored）**（`cargo test -p rtview-desktop --locked`）。
+- **测试：全绿（180 + 5 通过 / 0 失败 / 1 ignored）**（`cargo test -p rtview-desktop --locked`）。
 - **workspace 检查**：`cargo check --workspace --locked` 有**预存在编译错误，全部在 `sfrt-core/`（SFRT 迁移工作流，untracked，非 P1 GUI 改动）**：`contour/mod.rs`、`contour/rings.rs`、`geometry/layers.rs`、`lattice/scp_ac_hcp.rs`、`scart/stv.rs`、`output/rtstruct.rs`（unresolved imports `geometry_to_contours`/`keep_poly`、unstable `more_float_constants`、`usize: Neg` 等）。`rtview-desktop` 不依赖 `sfrt-core`，故 P1 的 `cargo check -p rtview-desktop --locked` 通过。**接手 P1 后续无需处理 sfrt-core；若需 workspace 全绿，属 SFRT 工作流范围。**
 
 ### 已解决的预存在失败（非 P1 引入，随本轮一并修掉以满足 P1 全绿验收）
@@ -95,6 +95,22 @@
 4. **面板内容仅打开时构建**（P3 决策）P2 沿用：`object_detail` 仅在 `tree_detail` 为 `Some` 时构建。
 5. **已加载标记/RT 分区为既有能力**：`display_tree.rs` 的 `（当前已加载）`/`（已加载）` 标记与分区结构在 P2 之前已存在（`loaded_struct`/`contains_loaded_struct`/`loaded_relationship_warnings`），P2 未改动其语义。
 
+## P4 已做项（2026-12-16，代码 + 测试全绿；P4-1/P4-2）
+
+### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `rust-ui/src/app.rs` | ① **P4-1 导入队列**：`Desktop.pending_loads: Vec<String>`；`request_load()`（加载中入队，否则立即 `load_folder`）与 `dequeue_load()`；`import()` 确认改走 `request_load`；`Event::Loaded` Ok/Err 分支与 `Event::TaskFailed(Load)` 分支在完成/失败/取消后出队继续；`cancel()`/`close_patient()` 清空队列；`Loaded` Err 的 `CoreError::Cancelled` 不再报为失败。② **P4-1 状态栏**：`task_indicators()`——队列计数（`load-queue`）、DVH 批次进度条（`dvh-progress`，curves/batch_ids 真实分数）、取消按钮（`task-cancel`，loading/排队/computing_dvh 时显示）。③ **P4-2 过期校验**：`Event::Curve` 第三参数携带提交时数据版本（`content_revision`）；`result_revision()` 从 Slice/Wash/Curve 结果提取版本；`receive()` 入口与当前数据比对，不一致静默丢弃并记 `StaleResult`/`Outcome::Stale`；`compute_dvh` worker 携带 revision。 |
+| `rust-ui/src/app_tests.rs` | 7 处既有 `Event::Curve` 构造适配改形（携带当前数据版本）；新增 `import_queue_and_stale_data_versions_are_handled`（入队/出队/取消清空/立即开始 + 切片/色洗/曲线版本不一致丢弃 + 版本一致接受）。 |
+
+### P4 关键决策记录（接手勿回退）
+
+1. **数据版本 = `DicomData.content_revision`**（内容 SHA-256，含 CT/STRUCT/PLAN/DOSE 修订）：Slice/Wash 帧的 key 本就携带 `data_revision`，DVH 曲线改为事件携带；落地时与当前数据比对，不一致即弃。与票据 generation 机制形成双层防护：票据管「任务是否被取代」，版本管「结果是否匹配当前数据」，后者是对未来「数据变更未 invalidate」回归的纵深防御。
+2. **`DvhDone`/`Projection` 不携带版本**：`DvhDone` 只设批次状态（数据更换必经 invalidate → generation 前进 → 票据拒绝）；Projection 不在 PLAN 清单，同由票据机制覆盖。
+3. **文件级导入进度后置**：scan 阶段为 WalkDir 全量读取（分母未知），decode 阶段分母已知但需 rust-core 解析器插桩（进度句柄贯穿 `load_session_data` → `load_internal` → `decode_image_volume`），跨模块改动本轮未做；状态栏现为阶段文本 + 队列计数 + 取消按钮 + DVH 批次进度条（唯一已知分母的任务）。
+4. **队列语义**：仅 `loading`（Load lane 忙碌）时入队；demo/RT 切换不入队（保持立即替换）；取消时清空整个队列（与 `cancel_all` 语义一致）。
+
 ## 关键决策（接手前必读）
 
 1. **包名是 `rtview-desktop`**（目录 `rust-ui/`）。AGENTS.md 写的 `cargo test -p rust-ui` 是错的，所有命令用 `-p rtview-desktop --locked`。
@@ -108,6 +124,7 @@
 9. `plot.rs` / `dvh_stats.rs` 数学语义不可动（权威实现）。
 10. **面板宽度禁用 resizable 组**：`adjust_to_container_size` 在面板 size 被闩锁后会按比例缩放全组，污染固定宽度（详见「P3 关键决策记录」）。面板宽度目前仅持久化不可拖拽；后续如需拖拽，用专用 drag handle 实现。
 11. **树导航键绑定必须用 `Some("rtview-tree")` 上下文**：全局绑定会在输入框聚焦时误触发（方向键/退格也是文本编辑键）；树容器需 `.track_focus(&tree_handle)`，行点击需显式 `window.focus(&tree_handle)`，否则 dispatch path 不含树上下文。
+12. **长任务结果落地必须校验数据版本**（P4-2）：Slice/Wash/Curve 结果携带 `content_revision`，`receive()` 入口与当前数据不一致即静默丢弃；新增长任务时结果须携带版本并走同一校验，不得只依赖票据 generation。
 
 ## 接手指引
 
@@ -115,10 +132,11 @@
 cd <repo-root>
 cargo check -p rtview-desktop --locked                     # 当前通过
 cargo test -p rtview-desktop --locked 2>&1 | grep -E "test result|FAILED"
-# 预期：179 passed; 0 failed; 1 ignored（另 main 二进制 5 passed）
+# 预期：180 passed; 0 failed; 1 ignored（另 main 二进制 5 passed）
 ```
 
-**下一步（P1、P3、P2 已完成，从 P4 开始）**：
-1. **P4** 数据管理增强：导入队列与进度、加载结果过期校验（数据版本比对）；多患者列表独立排期。
+**下一步（P1–P3、P4-1/P4-2 已完成）**：
+1. **P4-3 多患者列表**（PLAN 标注较大改动，独立排期）：左侧顶部患者/研究列表，数据模型从单 `session` 升为 `Vec`。
+2. （可选）**文件级导入进度**：需 rust-core 解析器插桩（见「P4 关键决策记录」第 3 条）。
 
 每阶段结束跑 `cargo test -p rtview-desktop --locked` 定向/全量，最后跑 workspace 检查。
