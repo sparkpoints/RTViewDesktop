@@ -258,38 +258,53 @@ pub(crate) fn flat_tree_in(
     lang: Lang,
 ) -> Vec<DisplayNode> {
     let labels = strings(lang);
-    let mut children = vec![DisplayNode {
-        key: "ct".into(),
-        label: match data {
-            Some(data) => format!("CT {} × {} × {}", data.width, data.height, data.slice_count),
-            None => format!("CT · {}", labels.text("暂无影像数据")),
-        },
-        object: None,
-        loaded_struct: false,
-        children: Vec::new(),
-    }];
     let mut by_uid: HashMap<(&str, &str), usize> = HashMap::new();
     for object in objects {
         *by_uid.entry((&object.modality, &object.uid)).or_default() += 1;
     }
-    // 同级顺序与侧栏历史一致：CT → RP → RD → RS。
-    for modality in ["RTPLAN", "RTDOSE", "RTSTRUCT"] {
-        for (index, object) in objects.iter().enumerate() {
-            if object.modality != modality {
-                continue;
-            }
-            let duplicate = by_uid[&(object.modality.as_str(), object.uid.as_str())] > 1;
-            children.push(object_display_node(object, index, data, labels, duplicate));
+
+    // 分组容器：CT 组始终存在（唯一影像序列）；RS/RD/RP 组仅在有对象时出现。
+    // 同级顺序：CT → 结构集（第 2 位）→ 剂量 → 计划。
+    let ct_group = DisplayNode {
+        key: "group-ct".into(),
+        label: format!("CT ({})", usize::from(data.is_some())),
+        object: None,
+        loaded_struct: false,
+        children: vec![DisplayNode {
+            key: "ct".into(),
+            label: match data {
+                Some(data) => {
+                    format!("CT {} × {} × {}", data.width, data.height, data.slice_count)
+                }
+                None => format!("CT · {}", labels.text("暂无影像数据")),
+            },
+            object: None,
+            loaded_struct: false,
+            children: Vec::new(),
+        }],
+    };
+
+    let mut rs_children: Vec<DisplayNode> = Vec::new();
+    let mut rd_children: Vec<DisplayNode> = Vec::new();
+    let mut rp_children: Vec<DisplayNode> = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        let duplicate = by_uid[&(object.modality.as_str(), object.uid.as_str())] > 1;
+        let node = object_display_node(object, index, data, labels, duplicate);
+        match object.modality.as_str() {
+            "RTSTRUCT" => rs_children.push(node),
+            "RTDOSE" => rd_children.push(node),
+            "RTPLAN" => rp_children.push(node),
+            _ => {}
         }
     }
-    // 快照仍可提供 ROI：扫描列表中无对应对象的已加载结构容器。
+    // 快照仍可提供 ROI：扫描列表中无对应对象的已加载结构容器，归入结构集组。
     if let Some(data) = data {
         if !data.struct_uid.is_empty()
             && !objects
                 .iter()
                 .any(|object| object.modality == "RTSTRUCT" && object.uid == data.struct_uid)
         {
-            children.push(DisplayNode {
+            rs_children.push(DisplayNode {
                 key: format!("RTSTRUCT:{}", key_component(&data.struct_uid)),
                 label: labels
                     .text("RTSTRUCT 当前已加载结构（扫描列表中无对应对象）")
@@ -300,6 +315,37 @@ pub(crate) fn flat_tree_in(
             });
         }
     }
+
+    let group = |key: &str, label: String, children: Vec<DisplayNode>| DisplayNode {
+        key: key.into(),
+        label,
+        object: None,
+        loaded_struct: false,
+        children,
+    };
+    let mut groups = vec![ct_group];
+    if !rs_children.is_empty() {
+        groups.push(group(
+            "group-rs",
+            format!("{} ({})", labels.text("结构集"), rs_children.len()),
+            rs_children,
+        ));
+    }
+    if !rd_children.is_empty() {
+        groups.push(group(
+            "group-rd",
+            format!("{} ({})", labels.text("剂量"), rd_children.len()),
+            rd_children,
+        ));
+    }
+    if !rp_children.is_empty() {
+        groups.push(group(
+            "group-rp",
+            format!("{} ({})", labels.text("计划"), rp_children.len()),
+            rp_children,
+        ));
+    }
+
     vec![DisplayNode {
         key: "patient".into(),
         label: match data {
@@ -308,7 +354,7 @@ pub(crate) fn flat_tree_in(
         },
         object: None,
         loaded_struct: false,
-        children,
+        children: groups,
     }]
 }
 

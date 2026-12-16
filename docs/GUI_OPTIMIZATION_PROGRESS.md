@@ -18,6 +18,7 @@
 | P3 主窗口/面板设置优化 | ✅ 完成（代码 + 测试全绿） | 折叠条、宽度记忆（持久化）、快捷键、WorkspaceState 统一落盘；见下「P3 已做项」 |
 | P4 数据管理增强 | ✅ 完成（P4-1/P4-2/P4-3 代码 + 测试全绿） | 导入队列与进度、加载结果过期校验、多患者列表；见下「P4 已做项」 |
 | P5 侧栏数据树与 ROI 编辑 | ✅ 完成（代码 + 测试全绿） | RustStation 式平铺树（CT/RP/RD/RS + 复选框）、ROI 复制/删除内存工作副本、菜单模块开关、删除 Data 页、信息保护；见下「P5 已做项」 |
+| 侧栏数据树重组（分组层级） | ✅ 完成（代码 + 测试全绿） | CT→RS→RD→RP 分组层级 + 引导线，选中信息右移计划信息面板，左树保持简洁；见下「侧栏数据树重组已做项」 |
 
 ## 当前状态（2026-12-16）
 
@@ -244,6 +245,25 @@
 5. **Data 页删除（#2）**：`WorkspaceTab::Data` 及 `MenuCommand::WorkspaceData` 整体移除；`layouts` 数组 5→4，各处 Data tab 特判（`visible_viewers`/`shows_analysis_pane`/`toggle_analysis_maximized`/`set_layout`）同步删除。
 6. **键盘导航经 `apply_tree_event`**：测试 harness 不激活键上下文栈（`window.press` 对 `Some("rtview-tree")` 上下文键不分发），故测试直接调 `apply_tree_event` 驱动；生产 `main.rs` 键绑定不变（树容器 `.track_focus(&tree_handle)`、行点击 `window.focus(&tree_handle)`）。
 7. **gpui Div 须 `.id()` + `#[cfg(test)] .test_support()`**：无 `.id()` 的 `div()` 返回裸 `Div` 无 fluent `on_click`，且必须 `.test_support()` 才能被 `window.find`；`roi-toolbar`/树行 label 两处因此补 ID。
+
+## 侧栏数据树重组已做项（2026-12-16，代码 + 测试全绿；分组层级 + 选中信息右移）
+
+### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `rust-ui/src/display_tree.rs` | `flat_tree_in` 改为分组层级：患者根 → `group-ct`/`group-rs`/`group-rd`/`group-rp`（顺序 CT→RS→RD→RP；RS/RD/RP 组非空才渲染，CT 组恒在），组标签 `名称 (数量)`；对象行仍走 `object_display_node`，标签不带剂量后缀。 |
+| `rust-ui/src/app.rs` | ① `tree_node` 加引导线（每层级 1px 竖线，`self_stretch` 拉通）；② `node_expandable` 收紧为仅 RS（已加载结构容器或已加载 RTSTRUCT），RD/RP 行不再可展开；③ `tree_expand_area` 仅 RS 保留 ROI 工具栏/表格；④ `tree_move` Up/Down 改按可见行步进（可跨分组边界）；⑤ 新增 `SelectedTreeTarget` 枚举与 `selected_tree_target()`，`plan_section` 按选中行动态显示关键信息（影像→影像尺寸/体素间距，结构集→标签+ROI 数量，剂量→剂量摘要，计划→Beam 信息）。 |
+| `rust-ui/src/lang.rs` | 新增 5 条双语文案：结构集/剂量/计划/影像尺寸/ROI 数量。 |
+| `rust-ui/src/sidebar_tests.rs` | 适配 3 测试：区段顺序断言改 ct<rs<dose<plan；键盘导航按分组层级 + 可见行步进取向重写（group-rs 收起/展开、Right 到 group-ct、Down×4 到 RTDOSE）。 |
+
+### 本轮关键决策记录（接手勿回退）
+
+1. **分组层级取代平铺树**：取代 P5 决策 1 的平铺顺序（CT→RP→RD→RS）；新顺序 CT→RS→RD→RP（RS 按需求提升至第二），组键 `group-ct`/`group-rs`/`group-rd`/`group-rp`，组节点无对象、不可单独选中；折叠键仍为 `data:<key>`，默认全展开（`display_collapsed` 空集）。
+2. **仅 RS 可展开**：`node_expandable` 只对已加载结构容器/已加载 RTSTRUCT 返回 true；RD/RP 选中信息改由右侧计划信息面板显示，避免空展开区与多余箭头；Left 在 RD/RP 行直接上移父级。
+3. **Up/Down 按可见行步进**：标准树导航语义，可跨分组边界（分组各仅一个子节点时同级步进无法跨组）；Left/Right 保留收起/展开/升降层级语义。
+4. **左树简洁、信息右移**：对象行仅人类可读 label + 加载态（UID/路径隐藏，沿用 P5 决策 2）；选中行关键信息在右侧「计划信息」面板动态显示，只读派生自 `tree_focus` + `objects`，无新增状态、无缓存失效边界变化。
+5. **引导线实现**：每层级 `div().w(px(12.)).self_stretch()` 容器居中 1px `bg(rgb(0x2f3d4d))` 竖线；引导线 div 不经 `test_support` 包裹，无需 ID；行 div 仍保留 `.id(row_id)`。
 
 ## 关键决策（接手前必读）
 

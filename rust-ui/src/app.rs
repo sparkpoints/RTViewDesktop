@@ -56,6 +56,16 @@ const AXES: [usize; 3] = [2, 1, 0];
 /// DVH 曲线流渲染通知的最大频率：批量计算期间按 100ms 节流，避免逐曲线全量重算绘图。
 const CURVE_NOTIFY_INTERVAL: Duration = Duration::from_millis(100);
 
+/// 树当前选中目标的类型；右侧「计划信息」面板据此动态显示关键内容。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedTreeTarget {
+    None,
+    Image,
+    Struct,
+    Dose,
+    Plan,
+}
+
 /// 后台 worker 线程数：随可用并行度自适应（核数-1，钳制 1..=6）；不可用时回退 3。
 fn default_worker_count() -> usize {
     std::thread::available_parallelism()
@@ -4923,19 +4933,93 @@ impl Desktop {
         section.into_any_element()
     }
 
+    /// 当前树选择对应的目标类型；供「计划信息」面板动态分发。
+    fn selected_tree_target(&self) -> SelectedTreeTarget {
+        let Some(key) = self.tree_focus.as_deref() else {
+            return SelectedTreeTarget::None;
+        };
+        if key == "ct" {
+            return SelectedTreeTarget::Image;
+        }
+        if let Some(index) = self.object_index_for_key(key) {
+            return match self.objects[index].modality.as_str() {
+                "RTSTRUCT" => SelectedTreeTarget::Struct,
+                "RTDOSE" => SelectedTreeTarget::Dose,
+                "RTPLAN" => SelectedTreeTarget::Plan,
+                _ => SelectedTreeTarget::None,
+            };
+        }
+        SelectedTreeTarget::None
+    }
+
+    /// 「计划信息」面板：依树选择动态显示关键内容（影像/结构/剂量/计划），
+    /// 未选中对象时回退到计划名 + 剂量概要。
     fn plan_section(&self, _cx: &mut Context<Self>) -> AnyElement {
         let mut view = div().flex().flex_col().gap_1();
-        if let Some(data) = &self.data {
-            view = view
-                .child(self.s().format("plan", &[format!("{}", data.plan_name)]))
-                .child(if data.dose_grid.is_some() {
-                    self.s()
-                        .format("dose_summary", &[format!("{:.2}", data.total_dose)])
+        match self.selected_tree_target() {
+            SelectedTreeTarget::Image => {
+                if let Some(data) = &self.data {
+                    view = view
+                        .child(format!(
+                            "{}: {} × {} × {}",
+                            self.s().text("影像尺寸"),
+                            data.width,
+                            data.height,
+                            data.slice_count
+                        ))
+                        .child(format!(
+                            "{}: {:.2} × {:.2} × {:.2} mm",
+                            self.s().text("体素间距"),
+                            data.pixel_spacing.0,
+                            data.pixel_spacing.1,
+                            data.pixel_spacing.2
+                        ));
                 } else {
-                    self.s().text("当前未加载剂量").into()
-                });
-        } else {
-            view = view.child(self.s().text("暂无影像数据，请先导入研究。"));
+                    view = view.child(self.s().text("暂无影像数据，请先导入研究。"));
+                }
+            }
+            SelectedTreeTarget::Struct => {
+                let index = self
+                    .tree_focus
+                    .as_deref()
+                    .and_then(|key| self.object_index_for_key(key));
+                if let Some(index) = index {
+                    let object = &self.objects[index];
+                    view = view.child(object.label.clone()).child(format!(
+                        "{}: {}",
+                        self.s().text("ROI 数量"),
+                        object.roi_count
+                    ));
+                }
+            }
+            SelectedTreeTarget::Dose => {
+                if let Some(data) = &self.data {
+                    if let Some(info) = self.dose_basic_info(data) {
+                        view = view.child(info);
+                    }
+                }
+            }
+            SelectedTreeTarget::Plan => {
+                if let Some(data) = &self.data {
+                    if let Some(info) = self.beam_info(data) {
+                        view = view.child(info);
+                    }
+                }
+            }
+            SelectedTreeTarget::None => {
+                if let Some(data) = &self.data {
+                    view = view
+                        .child(self.s().format("plan", &[format!("{}", data.plan_name)]))
+                        .child(if data.dose_grid.is_some() {
+                            self.s()
+                                .format("dose_summary", &[format!("{:.2}", data.total_dose)])
+                        } else {
+                            self.s().text("当前未加载剂量").into()
+                        });
+                } else {
+                    view = view.child(self.s().text("暂无影像数据，请先导入研究。"));
+                }
+            }
         }
         view.into_any_element()
     }
@@ -5599,7 +5683,7 @@ impl Desktop {
         cx.notify();
     }
 
-    /// 键盘导航：Up/Down 同层兄弟步进，Left/Right 收起/展开或升降层级。
+    /// 键盘导航：Up/Down 按显示顺序步进可见行，Left/Right 收起/展开或升降层级。
     fn tree_move(&mut self, direction: TreeDirection) {
         let Some(focus_key) = self.tree_focus.clone() else {
             return;
@@ -5619,20 +5703,14 @@ impl Desktop {
         let expandable = rows[current].has_children || self.node_expandable(&rows[current].key);
         match direction {
             TreeDirection::Up | TreeDirection::Down => {
-                let siblings: Vec<usize> = match rows[current].parent {
-                    Some(parent) => rows[parent].children.clone(),
-                    None => (0..rows.len())
-                        .filter(|index| rows[*index].parent.is_none())
-                        .collect(),
+                // 按显示顺序步进全部可见行（标准树导航，可跨分组边界；
+                // 避免分组各仅一个子节点时无法跨组移动）。
+                let target = match direction {
+                    TreeDirection::Down => current.checked_add(1),
+                    _ => current.checked_sub(1),
                 };
-                if let Some(position) = siblings.iter().position(|index| *index == current) {
-                    let target = match direction {
-                        TreeDirection::Down => position.checked_add(1),
-                        _ => position.checked_sub(1),
-                    };
-                    if let Some(&target) = target.and_then(|target| siblings.get(target)) {
-                        self.tree_focus = Some(rows[target].key.clone());
-                    }
+                if let Some(row) = target.and_then(|index| rows.get(index)) {
+                    self.tree_focus = Some(row.key.clone());
                 }
             }
             TreeDirection::Right => {
@@ -5739,7 +5817,8 @@ impl Desktop {
         let collapsed = self
             .display_collapsed
             .contains(&format!("data:{}", node.key));
-        let expandable = self.node_expandable(&node.key);
+        // 分组（有子节点）与已加载对象行均可展开。
+        let expandable = !node.children.is_empty() || self.node_expandable(&node.key);
         let row_id = self.tree_row_id(node, depth);
         let focused = self.tree_focus.as_deref() == Some(node.key.as_str());
         let is_related = node.object.is_some_and(|index| related.contains(&index));
@@ -5748,9 +5827,23 @@ impl Desktop {
             .flex()
             .items_center()
             .gap_1()
-            .pl(px(12. * depth as f32))
             .rounded_sm()
             .px_1();
+        // 缩进标记线：每层级一条竖线，逐行连接形成层级引导线。
+        if depth > 0 {
+            let mut guides = div().flex().flex_row().flex_shrink_0().self_stretch();
+            for _ in 0..depth {
+                guides = guides.child(
+                    div()
+                        .w(px(12.))
+                        .self_stretch()
+                        .flex()
+                        .justify_center()
+                        .child(div().w(px(1.)).self_stretch().bg(rgb(0x2f3d4d))),
+                );
+            }
+            row = row.child(guides);
+        }
         if focused {
             row = row.bg(rgb(0x243d5a));
         } else if is_related {
@@ -5773,19 +5866,8 @@ impl Desktop {
             let object = &self.objects[index];
             row = row.child(self.object_checkbox(&node.key, object, cx));
         }
-        // 行标签：RD 行追加总剂量；根行保留旧 loaded-context 按钮与摘要提示。
-        let mut label = node.label.clone();
-        if let Some(index) = node.object {
-            let object = &self.objects[index];
-            if object.modality == "RTDOSE" && object.total_dose > 0. {
-                label = format!(
-                    "{} · {} {:.2} Gy",
-                    label,
-                    self.s().text("总剂量"),
-                    object.total_dose
-                );
-            }
-        }
+        // 行标签保持简洁；剂量/Beam 详情移至右侧「计划信息」按选择动态显示。
+        let label = node.label.clone();
         let key = node.key.clone();
         if depth == 0 && self.data.is_some() {
             let details = self.data.as_ref().map(|data| {
@@ -5852,7 +5934,8 @@ impl Desktop {
         let mut column = div().flex().flex_col().gap_1();
         column = column.child(row.into_any_element());
         if !collapsed {
-            if expandable {
+            // 仅已加载对象行/已加载结构容器展开附加信息区；分组只渲染子节点。
+            if expandable && (node.object.is_some() || node.loaded_struct) {
                 column = column.child(self.tree_expand_area(node, cx));
             }
             for child in &node.children {
@@ -5889,7 +5972,8 @@ impl Desktop {
         format!("tree-row-{}", node.key)
     }
 
-    /// 展开区：RS 已加载行/已加载结构容器显示 ROI 工具栏与表格；RD 显示剂量基础信息；RP 显示 Beam 信息。
+    /// 展开区：仅 RS 已加载行/已加载结构容器显示 ROI 工具栏与表格（ROI 内容保留）；
+    /// 剂量/Beam 信息已移至右侧「计划信息」，按树选择动态显示。
     fn tree_expand_area(
         &self,
         node: &crate::display_tree::DisplayNode,
@@ -5904,28 +5988,6 @@ impl Desktop {
         if is_rs && !self.rois.is_empty() {
             area = area.child(self.roi_toolbar(cx));
             area = area.child(self.roi_tree(cx));
-        }
-        let is_rd = node.object.is_some_and(|index| {
-            let object = &self.objects[index];
-            object.modality == "RTDOSE" && self.object_loaded(object)
-        });
-        if is_rd {
-            if let Some(data) = &self.data {
-                if let Some(info) = self.dose_basic_info(data) {
-                    area = area.child(info);
-                }
-            }
-        }
-        let is_rp = node.object.is_some_and(|index| {
-            let object = &self.objects[index];
-            object.modality == "RTPLAN" && self.object_loaded(object)
-        });
-        if is_rp {
-            if let Some(data) = &self.data {
-                if let Some(info) = self.beam_info(data) {
-                    area = area.child(info);
-                }
-            }
         }
         area.into_any_element()
     }
@@ -6113,10 +6175,15 @@ impl Desktop {
             })
     }
 
-    /// 节点是否可展开：已加载对象行或已加载结构容器。
+    /// 节点是否可展开：仅 RS 相关行（已加载结构容器或已加载 RTSTRUCT）；
+    /// RD/RP 信息已移至右侧计划信息面板，行不再提供展开区。
     fn node_expandable(&self, key: &str) -> bool {
         self.node_info(key).is_some_and(|(object, loaded_struct)| {
-            loaded_struct || object.is_some_and(|index| self.object_loaded(&self.objects[index]))
+            loaded_struct
+                || object.is_some_and(|index| {
+                    self.objects[index].modality == "RTSTRUCT"
+                        && self.object_loaded(&self.objects[index])
+                })
         })
     }
 

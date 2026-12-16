@@ -120,7 +120,7 @@ fn patient_sidebar_roi_image_column_keeps_default_visibility_and_shared_scroll(
         ] {
             assert!(window.try_find(id).is_none());
         }
-        let sections = ["patient-ct", "patient-plan", "patient-dose", "patient-rs"]
+        let sections = ["patient-ct", "patient-rs", "patient-dose", "patient-plan"]
             .map(|id| window.find(id).bounds().origin.y);
         assert!(sections.windows(2).all(|pair| pair[0] < pair[1]));
         for id in [
@@ -790,8 +790,8 @@ fn data_tree_flat_modality_rows_keep_legacy_ids_and_loaded_indicators(cx: &mut T
         ] {
             assert!(window.find(id).visible(), "{id} missing");
         }
-        // 平铺顺序：ct < plan < dose < rs。
-        let ys = ["patient-ct", "patient-plan", "patient-dose", "patient-rs"]
+        // 分组顺序：ct < rs < dose < plan。
+        let ys = ["patient-ct", "patient-rs", "patient-dose", "patient-plan"]
             .map(|id| window.find(id).bounds().origin.y);
         assert!(ys.windows(2).all(|pair| pair[0] < pair[1]), "{ys:?}");
         // 已加载 RS 行可展开且默认展开：ROI 工具栏与表格可见。
@@ -845,41 +845,35 @@ fn data_tree_keyboard_navigation_steps_and_toggles_rows(cx: &mut TestAppContext)
             desktop.read(cx).tree_focus.as_deref(),
             Some("RTSTRUCT:demo.struct")
         );
-        // Up 步进到 RD 行（平铺顺序 ct < plan < dose < rs）。
+        // Up 步进到 RS 分组行（可见行序：patient < group-ct < ct < group-rs < RTSTRUCT）。
         desktop.update(cx, |view, cx| {
             view.apply_tree_event(TreeEvent::Move(TreeDirection::Up), cx);
         });
-        assert_eq!(
-            desktop.read(cx).tree_focus.as_deref(),
-            Some("RTDOSE:demo.dose")
-        );
-        // Left 收起已加载的 RD 行（可展开且原为展开）。
+        assert_eq!(desktop.read(cx).tree_focus.as_deref(), Some("group-rs"));
+        // Left 收起已展开的 RS 分组。
         desktop.update(cx, |view, cx| {
             view.apply_tree_event(TreeEvent::Move(TreeDirection::Left), cx);
         });
-        assert!(
-            desktop
-                .read(cx)
-                .display_collapsed
-                .contains("data:RTDOSE:demo.dose")
-        );
+        assert!(desktop.read(cx).display_collapsed.contains("data:group-rs"));
         // 再次 Left 上移到父级根节点。
         desktop.update(cx, |view, cx| {
             view.apply_tree_event(TreeEvent::Move(TreeDirection::Left), cx);
         });
         assert_eq!(desktop.read(cx).tree_focus.as_deref(), Some("patient"));
-        // Right 展开根节点并移到首个子级 CT。
+        // Right 展开根节点并移到首个子级分组 CT（RS 分组保持收起）。
         desktop.update(cx, |view, cx| {
             view.apply_tree_event(TreeEvent::Move(TreeDirection::Right), cx);
         });
-        assert_eq!(desktop.read(cx).tree_focus.as_deref(), Some("ct"));
-        // Down 步进回 RP 行。
-        desktop.update(cx, |view, cx| {
-            view.apply_tree_event(TreeEvent::Move(TreeDirection::Down), cx);
-        });
+        assert_eq!(desktop.read(cx).tree_focus.as_deref(), Some("group-ct"));
+        // Down 按可见行步进（RS 分组收起时：ct < group-rs < group-rd < RTDOSE）。
+        for _ in 0..4 {
+            desktop.update(cx, |view, cx| {
+                view.apply_tree_event(TreeEvent::Move(TreeDirection::Down), cx);
+            });
+        }
         assert_eq!(
             desktop.read(cx).tree_focus.as_deref(),
-            Some("RTPLAN:demo.plan")
+            Some("RTDOSE:demo.dose")
         );
         // Enter（Activate）当前行：对象行重新加载对应 RT 对象（Rejected 不 panic）。
         desktop.update(cx, |view, cx| {
@@ -888,7 +882,7 @@ fn data_tree_keyboard_navigation_steps_and_toggles_rows(cx: &mut TestAppContext)
         });
         assert_eq!(
             desktop.read(cx).tree_focus.as_deref(),
-            Some("RTPLAN:demo.plan")
+            Some("RTDOSE:demo.dose")
         );
     })
     .unwrap();
