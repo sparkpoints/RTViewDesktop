@@ -34,13 +34,15 @@ use rtview_core::{
     CoreError, DicomData, DvhCurve, MeshGenerator, Orientation, RoiId, RtObjectInfo, RtSelection,
     SliceRequest, SliceResult, StudySession, Wireframe, compute_dvh, compute_slice, export_csv,
 };
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex, atomic::Ordering},
-    time::Instant,
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 const ORIENTATIONS: [Orientation; 3] = [
@@ -49,6 +51,9 @@ const ORIENTATIONS: [Orientation; 3] = [
     Orientation::Sagittal,
 ];
 const AXES: [usize; 3] = [2, 1, 0];
+
+/// DVH 曲线流渲染通知的最大频率：批量计算期间按 100ms 节流，避免逐曲线全量重算绘图。
+const CURVE_NOTIFY_INTERVAL: Duration = Duration::from_millis(100);
 
 #[path = "slice_view.rs"]
 mod slice_view;
@@ -238,6 +243,14 @@ struct DvhPlotKey {
     max_dose: u64,
 }
 
+/// 逐曲线绘图点的有效性戳：显示设置与剂量网格基准（max_dose 位表示）；
+/// 任一变化即需整体重算逐曲线点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlotStamp {
+    settings: [bool; 3],
+    max_dose: u64,
+}
+
 #[derive(Clone)]
 struct DvhScreenSeries {
     points: Vec<[f32; 2]>,
@@ -252,6 +265,9 @@ struct DvhCache {
     member_epoch: u64,
     members: Option<(u64, Arc<Vec<usize>>)>,
     plot: Option<DvhPlotCacheEntry>,
+    /// 逐曲线绘图点（曲线索引 → 点集）：批次内曲线只追加、索引稳定，新增曲线时增量复用；
+    /// stamp（显示设置 + 剂量基准）变化时整体失效。
+    per_curve: Option<(PlotStamp, HashMap<usize, Vec<[f64; 2]>>)>,
     stats: HashMap<usize, rtview_core::DvhStats>,
     screen: Option<(DvhPlotKey, [u32; 4], Arc<Vec<DvhScreenSeries>>)>,
 }
@@ -261,6 +277,7 @@ impl DvhCache {
         self.member_epoch = self.member_epoch.wrapping_add(1);
         self.members = None;
         self.plot = None;
+        self.per_curve = None;
         self.stats.clear();
         self.screen = None;
     }
@@ -284,6 +301,77 @@ impl DvhCache {
 
     fn presentation_changed(&mut self) {
         self.screen = None;
+    }
+}
+
+/// 偏好后台写入线程：把高频 save_prefs 调用在固定窗口内合并，只落盘最新一份，
+/// 将磁盘写入（含 fsync）移出主线程。sender 被 drop（Desktop 销毁）后，
+/// 线程写完最后一批偏好即退出。
+struct PrefsWriter {
+    tx: Option<Sender<crate::settings::Preferences>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl PrefsWriter {
+    fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::Builder::new()
+            .name("rtview-prefs-writer".to_string())
+            .spawn(move || prefs_writer_loop(rx, |prefs| crate::settings::save_all(prefs)))
+            .expect("cannot spawn preferences writer thread");
+        Self {
+            tx: Some(tx),
+            join: Some(join),
+        }
+    }
+
+    fn save(&self, prefs: crate::settings::Preferences) {
+        if let Some(tx) = &self.tx {
+            // 通道已关闭时静默丢弃；退出前 writer 线程会写完最后一批。
+            let _ = tx.send(prefs);
+        }
+    }
+}
+
+impl Drop for PrefsWriter {
+    fn drop(&mut self) {
+        // 先关闭通道，再等待 writer 线程写完最后一批，确保退出时偏好不丢失。
+        self.tx = None;
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// 固定窗口内只保留最新偏好并一次性落盘；通道断开时写完最后一批后退出。
+fn prefs_writer_loop(
+    rx: mpsc::Receiver<crate::settings::Preferences>,
+    save: impl Fn(&crate::settings::Preferences) -> std::io::Result<()>,
+) {
+    const WINDOW: Duration = Duration::from_millis(300);
+    loop {
+        let Ok(mut latest) = rx.recv() else {
+            return;
+        };
+        let deadline = Instant::now() + WINDOW;
+        let mut disconnected = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(prefs) => latest = prefs,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if let Err(error) = save(&latest) {
+            eprintln!("rtview: failed to save preferences: {error}");
+        }
+        if disconnected {
+            return;
+        }
     }
 }
 
@@ -598,6 +686,8 @@ pub struct Desktop {
     pool: CpuPool,
     requests: RequestTracker,
     tx: async_channel::Sender<Event>,
+    /// P0：偏好防抖落盘的后台写入线程；测试构建为 None（save_prefs 不写盘）。
+    prefs_writer: Option<PrefsWriter>,
     _subscriptions: Vec<Subscription>,
     color_subscriptions: Vec<Subscription>,
     session: Option<Arc<Mutex<StudySession>>>,
@@ -678,6 +768,8 @@ pub struct Desktop {
     patients: Vec<PatientEntry>,
     current: Option<usize>,
     computing_dvh: bool,
+    /// DVH 曲线流最近一次渲染通知时刻；批量计算期间按 ≤10Hz 节流。
+    last_curve_notify: Option<Instant>,
     exporting: bool,
     uploaded_images: Rc<RefCell<HashMap<ImageId, UploadedImage>>>,
     image_draw_epoch: Rc<Cell<u64>>,
@@ -804,12 +896,16 @@ impl Desktop {
         self.dvh_name_sort = DvhNameSort::from_key(&prefs.dvh_sort);
     }
 
-    /// 全量落盘当前偏好（语言、模块、工作区）；测试不写用户目录。
+    /// 全量落盘当前偏好（语言、模块、工作区）；经后台线程防抖写入，测试不写用户目录。
+    /// 写入失败仅输出到 stderr（后台化后不再占用状态栏）。
     fn save_prefs(&mut self) {
         if cfg!(test) {
             return;
         }
-        if let Err(error) = crate::settings::save_all(&crate::settings::Preferences {
+        let Some(writer) = &self.prefs_writer else {
+            return;
+        };
+        writer.save(crate::settings::Preferences {
             lang: self.lang,
             modules: self.module_prefs.clone(),
             workspace: crate::settings::WorkspacePrefs {
@@ -823,12 +919,7 @@ impl Desktop {
                 analysis_mode: self.workspace.analysis_mode,
                 dvh_sort: self.dvh_name_sort.key().to_string(),
             },
-        }) {
-            self.status = Message::new(
-                format!("保存设置失败: {error}"),
-                format!("Failed to save settings: {error}"),
-            );
-        }
+        });
     }
 
     /// 打开指定模块并展开其区段；紧凑窗口下切到检查器面板。
@@ -1216,6 +1307,11 @@ impl Desktop {
             pool: CpuPool::new(10, 3),
             requests: RequestTracker::with_trace(10, TraceRecorder::from_env()),
             tx,
+            prefs_writer: if cfg!(test) {
+                None
+            } else {
+                Some(PrefsWriter::spawn())
+            },
             _subscriptions: subscriptions,
             color_subscriptions: Vec::new(),
             session: None,
@@ -1296,6 +1392,7 @@ impl Desktop {
             patients: Vec::new(),
             current: None,
             computing_dvh: false,
+            last_curve_notify: None,
             exporting: false,
             uploaded_images: Rc::new(RefCell::new(HashMap::new())),
             image_draw_epoch: Rc::new(Cell::new(0)),
@@ -1560,6 +1657,7 @@ impl Desktop {
                 }),
             ),
         };
+        let mut suppress_curve_notify = false;
         match event {
             Event::ExportRecovered(_, result) => {
                 self.exporting = false;
@@ -1675,6 +1773,17 @@ impl Desktop {
                 }
                 self.status =
                     Message::formatted("dvh_progress", &[format!("{}", self.curves.len())]);
+                // P0：曲线流渲染通知节流（≤10Hz）；状态同步更新不丢，
+                // DvhDone/取消/失败仍会 notify，最终渲染不受影响。
+                let now = Instant::now();
+                if self
+                    .last_curve_notify
+                    .is_none_or(|last| now.duration_since(last) >= CURVE_NOTIFY_INTERVAL)
+                {
+                    self.last_curve_notify = Some(now);
+                } else {
+                    suppress_curve_notify = true;
+                }
             }
             Event::DvhDone(ticket, result, millis) if self.requests.is_current(5, &ticket) => {
                 self.dvh_batch_state = match &result {
@@ -1722,6 +1831,9 @@ impl Desktop {
             trace.finish(outcome);
         } else {
             trace.mark_once(Stage::FirstCurve);
+        }
+        if suppress_curve_notify {
+            return;
         }
         cx.notify();
     }
@@ -2140,6 +2252,7 @@ impl Desktop {
         self.dvh_batch_ids = ids.clone();
         self.dvh_batch_state = "计算中";
         self.dvh_cache.get_mut().curves_reset();
+        self.last_curve_notify = None;
         self.tracker = None;
         self.computing_dvh = true;
         self.status = "正在计算 DVH…".into();
@@ -3244,19 +3357,39 @@ impl Desktop {
         }
         let max_dose = f64::from_bits(key.max_dose);
         let indices = self.displayed_indices();
+        let stamp = PlotStamp {
+            settings: key.settings,
+            max_dose: key.max_dose,
+        };
+        // P0：逐曲线增量复用——批次内曲线索引稳定（只追加），新增曲线时只计算新点集；
+        // 满缓存命中路径不变，仍返回同一 Arc。
         let series: Vec<_> = indices
             .iter()
-            .filter_map(|&index| self.curves.get(index))
-            .map(|curve| {
-                plot::plot_points(
-                    &curve
-                        .points
-                        .iter()
-                        .map(|p| (p.dose as f64, p.volume as f64))
-                        .collect::<Vec<_>>(),
-                    max_dose,
-                    self.plot_settings,
-                )
+            .filter_map(|&index| {
+                let mut cache = self.dvh_cache.borrow_mut();
+                let (curve_stamp, points) = cache
+                    .per_curve
+                    .get_or_insert_with(|| (stamp, HashMap::new()));
+                if *curve_stamp != stamp {
+                    *curve_stamp = stamp;
+                    points.clear();
+                }
+                if let Some(existing) = points.get(&index) {
+                    return Some(existing.clone());
+                }
+                let computed = self.curves.get(index).map(|curve| {
+                    plot::plot_points(
+                        &curve
+                            .points
+                            .iter()
+                            .map(|p| (p.dose as f64, p.volume as f64))
+                            .collect::<Vec<_>>(),
+                        max_dose,
+                        self.plot_settings,
+                    )
+                })?;
+                points.insert(index, computed.clone());
+                Some(computed)
             })
             .collect();
         let bounds = PlotBounds::from_series(&series, max_dose, self.plot_settings);

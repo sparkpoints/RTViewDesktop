@@ -9,6 +9,7 @@
 
 | 阶段 | 状态 | 说明 |
 |---|---|---|
+| P0 交互性能优化 | ✅ 完成（代码 + 测试全绿） | save_prefs 防抖异步化、DVH 绘图逐曲线增量缓存、曲线流渲染节流；见下「P0 已做项」 |
 | P1 右侧动态模块面板 | ✅ 完成（代码 + 测试全绿） | 见下「P1 已做项」 |
 | P2 左侧数据树增强 | ✅ 完成（代码 + 测试全绿） | 树模型缓存（引用代计数）、键盘导航、对象详情面板、引用链连带；见下「P2 已做项」 |
 | P3 主窗口/面板设置优化 | ✅ 完成（代码 + 测试全绿） | 折叠条、宽度记忆（持久化）、快捷键、WorkspaceState 统一落盘；见下「P3 已做项」 |
@@ -19,7 +20,7 @@
 
 - **编译：通过**，无新增警告。
   `cargo check -p rtview-desktop --locked` → Finished，零警告（仅 `block v0.1.6` 的 future-incompat 提示，与本项目无关）。
-- **测试：全绿（184 + 5 通过 / 0 失败 / 1 ignored）**（`cargo test -p rtview-desktop --locked`）。
+- **测试：全绿（186 + 5 通过 / 0 失败 / 1 ignored）**（`cargo test -p rtview-desktop --locked`；P0 新增 2 个测试）。
 - **workspace 检查**：`cargo check --workspace --locked` 有**预存在编译错误，全部在 `sfrt-core/`（SFRT 迁移工作流，untracked，非 P1 GUI 改动）**：`contour/mod.rs`、`contour/rings.rs`、`geometry/layers.rs`、`lattice/scp_ac_hcp.rs`、`scart/stv.rs`、`output/rtstruct.rs`（unresolved imports `geometry_to_contours`/`keep_poly`、unstable `more_float_constants`、`usize: Neg` 等）。`rtview-desktop` 不依赖 `sfrt-core`，故 P1 的 `cargo check -p rtview-desktop --locked` 通过。**接手 P1 后续无需处理 sfrt-core；若需 workspace 全绿，属 SFRT 工作流范围。**
 
 ### 已解决的预存在失败（非 P1 引入，随本轮一并修掉以满足 P1 全绿验收）
@@ -28,6 +29,25 @@
 |---|---|---|---|
 | `app::tests::workspace_empty_and_no_dose_layouts_remain_navigable` | `rust-ui/src/app_tests.rs` | `missing ElementId Name("compute")` | 断言 `window.find("compute")`，但 `compute` 元素 ID 在全部源码中**从未定义**（`git log -S'"compute"'` 仅测试引用，`app.rs` 从未有）。初提交起即失败的死断言。改为断言实际存在的 `statistics` 按钮。 |
 | `app::tests::workspace_navigation_preserves_data_frames_curves_cache_and_tickets` | `rust-ui/src/app_tests.rs` | 同上 | 同上，改为断言 `statistics`。 |
+
+## P0 已做项（2026-12-16，代码 + 测试全绿；交互性能优化）
+
+针对「切换结构/DVH/3D、选择 ROI、DVH 计算期间」的明显延迟，P0 消除三处主线程瓶颈（评估结论：主线程串行化是主要矛盾）：
+
+### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `rust-ui/src/app.rs` | ① **P0-1 偏好落盘防抖异步化**：新增 `PrefsWriter`（mpsc + 后台线程 `rtview-prefs-writer`，300ms 窗口只写最新一份）与 `prefs_writer_loop`；`save_prefs` 改为 send（测试构建 `prefs_writer: None` 仍 no-op）；`Drop` 先关通道再 join，退出前写完最后一批。写入失败由状态栏改为 stderr（行为变化）。② **P0-2 绘图逐曲线增量缓存**：`DvhCache` 增 `per_curve: Option<(PlotStamp, HashMap<usize, Vec<[f64;2]>>)>`（`PlotStamp = 显示设置[bool;3] + max_dose 位`）；`curves_reset` 清空；`plot_series` 满缓存命中仍返回同一 Arc，miss 时按曲线索引复用点集（批次内只追加、索引稳定），仅新曲线计算 `plot::plot_points`；`plot.rs` 数学未动。③ **P0-3 曲线流渲染节流**：新增 `last_curve_notify` 字段与 `CURVE_NOTIFY_INTERVAL`（100ms）；`receive()` 的 `Event::Curve` 分支状态同步更新不变，`cx.notify()` 节流至 ≤10Hz；`DvhDone`/取消/失败/stale 仍必 notify，最终渲染不丢；trace `FirstCurve` 标记不受影响。 |
+| `rust-ui/src/app_tests.rs` | 新增 2 个测试：`dvh_per_curve_points_reuse_on_append_and_invalidate_by_stamp`（增量复用 + stamp/curves_reset 失效）、`prefs_writer_coalesces_rapid_saves_and_writes_latest`（三连发只写 1 次且为最新）。 |
+
+### P0 关键决策记录（接手勿回退）
+
+1. **满缓存命中必须返回同一 Arc**：`plot_series` 的满缓存路径不可破坏（`app_tests` 有 `Arc::ptr_eq` 断言）；增量只发生在 miss 路径。
+2. **per_curve 失效靠 stamp + curves_reset 双保险**：显示设置（微分/相对剂量/相对体积）与 max_dose 任一变即整体重算；所有 `curves.clear()` 路径均已配对 `curves_reset`，曲线索引在批次内稳定（只追加），故 per_curve 按索引缓存安全。
+3. **节流只作用于 Curve 事件**：`suppress_curve_notify` 仅跳过末尾 `cx.notify()`，trace 标记与状态字段照常；DvhDone/cancel/TaskFailed/stale 路径不受影响。测试断言 state 而非 notify，节流对既有测试安全。
+4. **PrefsWriter 线程生命周期**：随 `Desktop` drop 退出（tx drop → 写完最后一批 → 线程返回）；`Drop` 中先 `tx = None` 再 join，避免死锁且保证退出时偏好不丢。`settings::save(lang)`（菜单切语言）仍为同步一次性写入，未改。
+5. **P0 未动**：`plot.rs`/`dvh_stats.rs` 数学、`CpuPool` 规模（3 worker）、3D 线框串行生成、2D overlay 逐帧变换——属 P1/P2 性能后续（rayon DVH 并行、worker 自适应、线框并行、overlay 屏幕空间缓存、隐藏时保留 painted_frames）。
 
 ## P1 已做项（全部可编译）
 
@@ -176,12 +196,13 @@
 cd <repo-root>
 cargo check -p rtview-desktop --locked                     # 当前通过
 cargo test -p rtview-desktop --locked 2>&1 | grep -E "test result|FAILED"
-# 预期：184 passed; 0 failed; 1 ignored（另 main 二进制 5 passed）
+# 预期：186 passed; 0 failed; 1 ignored（另 main 二进制 5 passed）
 ```
 
-**下一步（P1–P5 已完成）**：
-1. （可选）**文件级导入进度**：需 rust-core 解析器插桩（见「P4 关键决策记录」第 3 条）。
-2. （可选）**患者列表增强**：拖拽排序、per-patient ROI 显示状态保留（当前切换患者时 ROI 显示状态重置，与跨研究语义一致）。
-3. （可选）**ROI 编辑持久化**：当前复制/删除仅内存工作副本，切换 RT 即丢弃；如需落盘需扩展 session 写回 RTSTRUCT（与 SFRT 写回路径合并评估）。
+**下一步（P0–P5 已完成）**：
+1. （可选）**性能 P1/P2 后续**：rayon DVH 多 ROI 并行（rust-core 加 rayon，`dvh_equivalence` 保护）、worker 3 → min(cores-1, 6)、3D 线框 rayon/渐进生成、2D overlay 屏幕空间缓存、隐藏视图保留 painted_frames。
+2. （可选）**文件级导入进度**：需 rust-core 解析器插桩（见「P4 关键决策记录」第 3 条）。
+3. （可选）**患者列表增强**：拖拽排序、per-patient ROI 显示状态保留（当前切换患者时 ROI 显示状态重置，与跨研究语义一致）。
+4. （可选）**ROI 编辑持久化**：当前复制/删除仅内存工作副本，切换 RT 即丢弃；如需落盘需扩展 session 写回 RTSTRUCT（与 SFRT 写回路径合并评估）。
 
 每阶段结束跑 `cargo test -p rtview-desktop --locked` 定向/全量，最后跑 workspace 检查。

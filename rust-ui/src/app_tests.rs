@@ -4275,3 +4275,87 @@ fn statistics_window_closes_and_reopens_without_duplicate_windows(cx: &mut TestA
     .unwrap();
     cx.update(|cx| assert_eq!(cx.windows().len(), 2));
 }
+
+/// P0：逐曲线绘图点缓存——新增曲线时复用旧点集，stamp/curves_reset 失效。
+#[gpui_kit::test]
+fn dvh_per_curve_points_reuse_on_append_and_invalidate_by_stamp(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup(cx);
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, cx| {
+            let data = view.data.as_ref().unwrap();
+            let ids: Vec<_> = view.rois.iter().map(|roi| roi.id.clone()).collect();
+            let mut curves = Vec::new();
+            compute_dvh(data, &ids, 1., &AtomicBool::new(false), |curve| {
+                curves.push(curve);
+            })
+            .unwrap();
+            assert!(curves.len() >= 2);
+
+            view.curves.push(curves[0].clone());
+            view.dvh_cache.get_mut().curve_appended(true);
+            let (first, _) = view.plot_series();
+            assert_eq!(first.len(), 1);
+            let per_curve = view
+                .dvh_cache
+                .borrow()
+                .per_curve
+                .clone()
+                .expect("per_curve populated");
+            assert_eq!(per_curve.1.len(), 1);
+
+            // 追加曲线：旧曲线点集复用，仅新曲线计算。
+            view.curves.push(curves[1].clone());
+            view.dvh_cache.get_mut().curve_appended(true);
+            let (second, _) = view.plot_series();
+            assert_eq!(second.len(), 2);
+            let per_curve = view.dvh_cache.borrow().per_curve.clone().unwrap();
+            assert_eq!(per_curve.1.len(), 2);
+
+            // 显示设置变化：stamp 失效，全部重算。
+            view.plot_settings.differential = true;
+            view.dvh_cache.get_mut().presentation_changed();
+            let (differential, _) = view.plot_series();
+            assert_eq!(differential.len(), 2);
+            let per_curve = view.dvh_cache.borrow().per_curve.clone().unwrap();
+            assert!(per_curve.0.settings[0]);
+            assert_eq!(per_curve.1.len(), 2);
+
+            // curves_reset 清空逐曲线缓存。
+            view.dvh_cache.get_mut().curves_reset();
+            assert!(view.dvh_cache.borrow().per_curve.is_none());
+        })
+    })
+    .unwrap();
+}
+
+/// P0：偏好后台写入——固定窗口内合并为最新一份，通道关闭后写完退出。
+#[test]
+fn prefs_writer_coalesces_rapid_saves_and_writes_latest() {
+    use crate::settings::Preferences;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+
+    let (tx, rx) = mpsc::channel();
+    let mut expected = String::new();
+    for index in 0..3 {
+        let mut prefs = Preferences::default();
+        prefs.workspace.dvh_sort = format!("batch-{index}");
+        expected = format!("batch-{index}");
+        tx.send(prefs).unwrap();
+    }
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let sink = writes.clone();
+    // 先入队再启动 writer：三条偏好确定性地落在同一窗口内，触发“合并为最新”路径。
+    let handle = std::thread::spawn(move || {
+        super::prefs_writer_loop(rx, |prefs| {
+            sink.lock().unwrap().push(prefs.clone());
+            Ok(())
+        })
+    });
+    drop(tx);
+    handle.join().unwrap();
+    let writes = writes.lock().unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].workspace.dvh_sort, expected);
+}
