@@ -12,6 +12,7 @@
 | P0 交互性能优化 | ✅ 完成（代码 + 测试全绿） | save_prefs 防抖异步化、DVH 绘图逐曲线增量缓存、曲线流渲染节流；见下「P0 已做项」 |
 | 性能优化第二批 | ✅ 完成（代码 + 测试全绿） | rayon 跨 ROI DVH 并行、worker 数自适应、3D 线框并行生成；见下「性能优化第二批已做项」 |
 | 性能优化第三批 | ✅ 完成（代码 + 测试全绿） | 2D overlay 屏幕空间缓存（弱引用帧 + 变换复用）、roi_styles O(1) 查找；见下「性能优化第三批已做项」 |
+| 性能优化第四批 | ✅ 完成（代码 + 测试全绿） | compute_slice rayon 并行、DICOM 扫描并行；见下「性能优化第四批已做项」 |
 | P1 右侧动态模块面板 | ✅ 完成（代码 + 测试全绿） | 见下「P1 已做项」 |
 | P2 左侧数据树增强 | ✅ 完成（代码 + 测试全绿） | 树模型缓存（引用代计数）、键盘导航、对象详情面板、引用链连带；见下「P2 已做项」 |
 | P3 主窗口/面板设置优化 | ✅ 完成（代码 + 测试全绿） | 折叠条、宽度记忆（持久化）、快捷键、WorkspaceState 统一落盘；见下「P3 已做项」 |
@@ -88,6 +89,36 @@
 3. **缓存键 = (frame Arc 指针, ViewTransform)**：`ViewTransform` 派生 PartialEq 且字段恒有限（`new` 对 zoom/pan 消毒），`==` 安全；帧按 `Arc::ptr_eq` 比较（SliceFrame 不可变）。不用 ImageKey 作键（visible_rois 多变，会造成无谓失效）。
 4. **失效点**：`invalidate()` 必清（数据变化 + 释放内存）；切片/缩放/平移/边界变化由指针或 transform 失配自动重建；ROI 可见性变化触发新切片请求（visible_rois 属 ImageKey）→ 新帧 → 自动重建。stale 判定必须先于点阵使用（`get_or_insert_with` 新建槽位后必须重建点阵，否则空点阵索引 panic——首批实现踩坑）。
 5. **单槽缓存足够**：每轴一槽、最后使用 wins；点阵有界（每轴一帧轮廓），帧被替换时旧点阵随旧条目释放。
+
+## 性能优化第四批已做项（2026-12-16，代码 + 测试全绿；compute_slice rayon 并行 / DICOM 扫描并行）
+
+针对「CT 层浏览、选择层按钮拉动明显跳跃」：冒烟 trace 显示 `compute_done_to_commit` p95=161ms（worker→UI 异步派发，主线程忙时排队）、`commit_to_paint` p50=33.7ms——延迟主体在事件返回 + 帧/渲染管线而非计算本身。本批压缩每帧 `compute_slice` 与 DICOM 扫描的计算负载，减轻主线程事件循环压力。
+
+### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `rust-core/src/slice.rs` | ① `compute_slice` 像素提取 + W/L 窗宽窗位融合为单次 rayon 并行遍历（按行 `par_chunks_mut`，消除中间 `Vec<i16>`）；② ROI 轮廓提取改 `par_iter().map().collect()`（保持 visible_rois 顺序与每 ROI 轮廓顺序）；③ 剂量重采样改行并行填充扁平 `Vec<f32>` + `Array2::from_shape_vec`（行互不重叠，拷贝可忽略）；④ 等值线改 `par_iter()` 逐 level MS 运行（保持 dose_percentages 顺序与 level 内段顺序）。cancel 语义不变：行/ROI/轮廓/level 均保留 `check_cancel`，`try_for_each`/Result collect 短路调度。新增 `#[ignore]` 合成基准 `bench_realistic_compute_slice_breakdown`（512×512×200 CT + 512×512×120 剂量 + 20 ROI×30 轮廓）。 |
+| `rust-core/src/dicom_parser.rs` | `load_folder_with_cancel` 扫描阶段并行化：目录遍历（WalkDir）保持串行收集路径，逐文件 open+SHA256+解析/分类交给 ≤4 个工作线程（`thread::scope`，与 `decode_image_volume` 同模式）；结果按发现顺序归位（slots 按索引预分配），保证 patient_name 取首个影像文件、RT 对象顺序与串行版一致（`select_rt_objects` 回退取首个 RT 对象，顺序敏感）。无法解析的文件静默跳过（保持 `if let Ok` 语义）；cancel 逐文件检查，worker 记录 `Err(Cancelled)` 后 break。 |
+
+### 性能第四批实测数据（合成数据，非临床验证）
+
+| 场景 | 优化前 | 优化后 |
+|---|---|---|
+| compute_slice ct+dose(7)（512²） | 3.74ms | 1.43ms |
+| compute_slice ct+roi+dose(7) | 3.84ms | 1.42ms |
+| DICOM 扫描 247×256² CT（~31MB） | 76ms | 20ms（3.8x） |
+| 总加载 247×256² CT | 137ms | 81ms |
+| DICOM 扫描 131 小文件（4×4） | 4ms | 2ms（固定开销主导） |
+
+### 性能第四批关键决策记录（接手勿回退）
+
+1. **数学语义不变**：W/L f32 表达式、行映射（Axial/Coronal/Sagittal）、最近邻剂量重采样、MS 等值线算法均未动——只改执行方式；等价性测试（`dose_plane_three_axes_preserves_gray_flip_nearest_and_contours` 等）与 23 个集成测试全绿。
+2. **顺序保持是硬约束**：扫描结果必须按发现顺序归位——patient_name 取首个影像文件、`select_rt_objects` 回退取首个 RT 对象，均顺序敏感；worker 按索引写预分配槽位，主线程按序归位并返回首个错误（与串行“首个错误即中止”一致）。
+3. **线程模型**：slice 并行共享 rayon 全局池（与第二批 DVH/线框同池，CpuPool worker 仅作驱动，无嵌套死锁）；扫描并行用 `thread::scope` 独立线程（≤4），不占 rayon 池。
+4. **取消语义**：协作式取消不变——扫描 worker 逐文件记录 `Err(Cancelled)` 后 break，主线程按发现顺序归位返回首个错误；在途 chunk 完成（与串行“完成当前文件再响应”一致）。
+5. **decode 阶段复核哈希是有意为之**（TOCTOU 防护，`file_revision` 复核），本批未动。
+6. **残留延迟在事件返回/渲染管线**：本批压缩 compute/scan 负载，但 `compute_done_to_commit` p95=161ms 与 `commit_to_paint` p50=33.7ms 仍是“拉动跳跃”的主要来源；切片预取（N±1）与渲染/派发路径优化为后续候选（见接手指引）。
 
 ## P1 已做项（全部可编译）
 
@@ -239,8 +270,8 @@ cargo test -p rtview-desktop --locked 2>&1 | grep -E "test result|FAILED"
 # 预期：186 passed; 0 failed; 1 ignored（另 main 二进制 5 passed）
 ```
 
-**下一步（P0–P5 与性能三批已完成）**：
-1. （可选）**性能后续**：overlay 屏幕空间缓存已由第三批完成；「隐藏视图保留 painted_frames」已评估否决（与退役帧回收不变量冲突，且 `frames[axis]` 隐藏时保留、无收益）。剩余可选：`uploaded_images` 无容量上限（仅 close/release 时 drain），长会话多帧历史可考虑 LRU 淘汰。
+**下一步（P0–P5 与性能四批已完成）**：
+1. （可选）**性能后续**：compute_slice/扫描并行已由第四批完成；overlay 屏幕空间缓存已由第三批完成；「隐藏视图保留 painted_frames」已评估否决（与退役帧回收不变量冲突，且 `frames[axis]` 隐藏时保留、无收益）。剩余候选（按收益排序）：① 切片预取 N±1（几何缓存已覆盖重访，预取降低首次滑动延迟；注意与 cancel/wash 取消的交互）；② 事件返回/渲染管线（`compute_done_to_commit` p95=161ms、`commit_to_paint` p50=33.7ms 为当前主要延迟源）；③ `uploaded_images` 无容量上限（仅 close/release 时 drain），长会话多帧历史可考虑 LRU 淘汰。
 2. （可选）**文件级导入进度**：需 rust-core 解析器插桩（见「P4 关键决策记录」第 3 条）。
 3. （可选）**患者列表增强**：拖拽排序、per-patient ROI 显示状态保留（当前切换患者时 ROI 显示状态重置，与跨研究语义一致）。
 4. （可选）**ROI 编辑持久化**：当前复制/删除仅内存工作副本，切换 RT 即丢弃；如需落盘需扩展 session 写回 RTSTRUCT（与 SFRT 写回路径合并评估）。

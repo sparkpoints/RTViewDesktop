@@ -1,5 +1,6 @@
 use crate::marching_squares::MarchingSquares;
 use crate::{check_cancel, CoreError, DicomData, Rgb, RoiId};
+use rayon::prelude::*;
 use std::sync::{atomic::AtomicBool, Arc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,74 +87,58 @@ pub fn compute_slice(
     }
     let orientation = inner.orientation;
     let idx = inner.slice_index;
-    let (width, height, pixels) = match orientation {
+    let (width, height) = match orientation {
         Orientation::Axial => {
             if idx >= dicom_data.slice_count {
                 return Err(CoreError::OutOfRange("Axial index out of range".into()));
             }
-            let w = dicom_data.width;
-            let h = dicom_data.height;
-            let mut p = Vec::with_capacity(w * h);
-            for r in 0..h {
-                check_cancel(cancel)?;
-                for c in 0..w {
-                    p.push(dicom_data.pixel_data[[idx, r, c]]);
-                }
-            }
-            (w, h, p)
+            (dicom_data.width, dicom_data.height)
         }
         Orientation::Coronal => {
             if idx >= dicom_data.height {
                 return Err(CoreError::OutOfRange("Coronal index out of range".into()));
             }
-            let w = dicom_data.width;
-            let h = dicom_data.slice_count;
-            let mut p = Vec::with_capacity(w * h);
-            for s in (0..h).rev() {
-                check_cancel(cancel)?;
-                // Standard medical view flip
-                for c in 0..w {
-                    p.push(dicom_data.pixel_data[[s, idx, c]]);
-                }
-            }
-            (w, h, p)
+            (dicom_data.width, dicom_data.slice_count)
         }
         Orientation::Sagittal => {
             if idx >= dicom_data.width {
                 return Err(CoreError::OutOfRange("Sagittal index out of range".into()));
             }
-            let w = dicom_data.height;
-            let h = dicom_data.slice_count;
-            let mut p = Vec::with_capacity(w * h);
-            for s in (0..h).rev() {
-                check_cancel(cancel)?;
-                for r in 0..w {
-                    p.push(dicom_data.pixel_data[[s, r, idx]]);
-                }
-            }
-            (w, h, p)
+            (dicom_data.height, dicom_data.slice_count)
         }
     };
 
-    // Apply Window/Level
+    // Apply Window/Level；提取与窗宽窗位融合，按输出行并行（行区间互不重叠）。
     let wc = inner.window_center;
     let ww = inner.window_width;
     let min = wc - ww / 2.0;
     let max = wc + ww / 2.0;
-
-    let image_data: Vec<u8> = pixels
-        .into_iter()
-        .map(|hu| {
-            let hu = hu as f32;
-            if hu <= min {
-                0
-            } else if hu >= max {
-                255
-            } else {
-                ((hu - min) / ww * 255.0) as u8
-            }
-        })
-        .collect::<Vec<u8>>();
+    let mut image_data = vec![0u8; width * height];
+    if width > 0 && height > 0 {
+        image_data
+            .par_chunks_mut(width)
+            .enumerate()
+            .try_for_each(|(y, row)| {
+                check_cancel(cancel)?;
+                for (x, out) in row.iter_mut().enumerate() {
+                    let hu = match orientation {
+                        Orientation::Axial => dicom_data.pixel_data[[idx, y, x]],
+                        // Standard medical view flip
+                        Orientation::Coronal => dicom_data.pixel_data[[height - 1 - y, idx, x]],
+                        Orientation::Sagittal => dicom_data.pixel_data[[height - 1 - y, x, idx]],
+                    };
+                    let hu = hu as f32;
+                    *out = if hu <= min {
+                        0
+                    } else if hu >= max {
+                        255
+                    } else {
+                        ((hu - min) / ww * 255.0) as u8
+                    };
+                }
+                Ok(())
+            })?;
+    }
 
     // --- 计算 2D 轮廓 ---
     let mut response_contours = Vec::new();
@@ -193,76 +178,88 @@ pub fn compute_slice(
         )
     };
 
-    for roi_id in &inner.visible_rois {
-        check_cancel(cancel)?;
-        if let Some(roi) = dicom_data.roi(roi_id) {
-            for contour in &roi.contours {
-                check_cancel(cancel)?;
-                if contour.points.len() < 3 || contour.points.len() % 3 != 0 {
-                    continue;
-                }
+    // ROI 轮廓：按 ROI 并行，输出保持 visible_rois 顺序与 ROI 内轮廓顺序。
+    let per_roi: Vec<Result<Vec<RoiContour2D>, CoreError>> = inner
+        .visible_rois
+        .par_iter()
+        .map(|roi_id| {
+            check_cancel(cancel)?;
+            let mut matched_contours = Vec::new();
+            if let Some(roi) = dicom_data.roi(roi_id) {
+                for contour in &roi.contours {
+                    check_cancel(cancel)?;
+                    if contour.points.len() < 3 || contour.points.len() % 3 != 0 {
+                        continue;
+                    }
 
-                let mut points_2d = Vec::new();
-                let mut matched = false;
+                    let mut points_2d = Vec::new();
+                    let mut matched = false;
 
-                match orientation {
-                    Orientation::Axial => {
-                        let target_slice = idx as f64;
-                        for i in (0..contour.points.len()).step_by(3) {
-                            let (c, r, s) = world_to_ct(
-                                contour.points[i] as f64,
-                                contour.points[i + 1] as f64,
-                                contour.points[i + 2] as f64,
-                            );
-                            if (s - target_slice).abs() < 0.5 {
-                                matched = true;
-                                points_2d.push(c as f32);
-                                points_2d.push(r as f32);
+                    match orientation {
+                        Orientation::Axial => {
+                            let target_slice = idx as f64;
+                            for i in (0..contour.points.len()).step_by(3) {
+                                let (c, r, s) = world_to_ct(
+                                    contour.points[i] as f64,
+                                    contour.points[i + 1] as f64,
+                                    contour.points[i + 2] as f64,
+                                );
+                                if (s - target_slice).abs() < 0.5 {
+                                    matched = true;
+                                    points_2d.push(c as f32);
+                                    points_2d.push(r as f32);
+                                }
                             }
                         }
-                    }
-                    Orientation::Coronal => {
-                        let target_row = idx as f64;
-                        for i in (0..contour.points.len()).step_by(3) {
-                            let (c, r, s) = world_to_ct(
-                                contour.points[i] as f64,
-                                contour.points[i + 1] as f64,
-                                contour.points[i + 2] as f64,
-                            );
-                            if (r - target_row).abs() < 0.5 {
-                                matched = true;
-                                points_2d.push(c as f32);
-                                points_2d.push(((dicom_data.slice_count - 1) as f64 - s) as f32);
+                        Orientation::Coronal => {
+                            let target_row = idx as f64;
+                            for i in (0..contour.points.len()).step_by(3) {
+                                let (c, r, s) = world_to_ct(
+                                    contour.points[i] as f64,
+                                    contour.points[i + 1] as f64,
+                                    contour.points[i + 2] as f64,
+                                );
+                                if (r - target_row).abs() < 0.5 {
+                                    matched = true;
+                                    points_2d.push(c as f32);
+                                    points_2d
+                                        .push(((dicom_data.slice_count - 1) as f64 - s) as f32);
+                                }
                             }
                         }
-                    }
-                    Orientation::Sagittal => {
-                        let target_col = idx as f64;
-                        for i in (0..contour.points.len()).step_by(3) {
-                            let (c, r, s) = world_to_ct(
-                                contour.points[i] as f64,
-                                contour.points[i + 1] as f64,
-                                contour.points[i + 2] as f64,
-                            );
-                            if (c - target_col).abs() < 0.5 {
-                                matched = true;
-                                points_2d.push(r as f32);
-                                points_2d.push(((dicom_data.slice_count - 1) as f64 - s) as f32);
+                        Orientation::Sagittal => {
+                            let target_col = idx as f64;
+                            for i in (0..contour.points.len()).step_by(3) {
+                                let (c, r, s) = world_to_ct(
+                                    contour.points[i] as f64,
+                                    contour.points[i + 1] as f64,
+                                    contour.points[i + 2] as f64,
+                                );
+                                if (c - target_col).abs() < 0.5 {
+                                    matched = true;
+                                    points_2d.push(r as f32);
+                                    points_2d
+                                        .push(((dicom_data.slice_count - 1) as f64 - s) as f32);
+                                }
                             }
                         }
-                    }
-                };
+                    };
 
-                if matched && !points_2d.is_empty() {
-                    response_contours.push(RoiContour2D {
-                        id: roi_id.clone(),
-                        name: roi.name.clone(),
-                        points: points_2d.chunks_exact(2).map(|p| [p[0], p[1]]).collect(),
-                        color: roi.color,
-                    });
+                    if matched && !points_2d.is_empty() {
+                        matched_contours.push(RoiContour2D {
+                            id: roi_id.clone(),
+                            name: roi.name.clone(),
+                            points: points_2d.chunks_exact(2).map(|p| [p[0], p[1]]).collect(),
+                            color: roi.color,
+                        });
+                    }
                 }
             }
-        }
+            Ok(matched_contours)
+        })
+        .collect();
+    for contours in per_roi {
+        response_contours.extend(contours?);
     }
 
     // --- 计算剂量等值线 ---
@@ -290,57 +287,77 @@ pub fn compute_slice(
                 (dc, dr, df)
             };
 
-            // 将剂量重采样到当前 CT 视图像素网格，保证空间对齐
-            let mut dose_slice = ndarray::Array2::<f32>::zeros((height, width));
+            // 将剂量重采样到当前 CT 视图像素网格，保证空间对齐；按行并行（行区间互不重叠）。
+            let mut dose_flat = vec![0f32; width * height];
             let mut covered = vec![false; width * height];
-            for y in 0..height {
-                check_cancel(cancel)?;
-                for x in 0..width {
-                    let (c_ct, r_ct, s_ct) = match orientation {
-                        Orientation::Axial => (x as f64, y as f64, idx as f64),
-                        Orientation::Coronal => (
-                            x as f64,
-                            idx as f64,
-                            (dicom_data.slice_count - 1 - y) as f64,
-                        ),
-                        Orientation::Sagittal => (
-                            idx as f64,
-                            x as f64,
-                            (dicom_data.slice_count - 1 - y) as f64,
-                        ),
-                    };
-                    let (wx, wy, wz) = ct_to_world(c_ct, r_ct, s_ct);
-                    let (dc, dr, df) = world_to_dose(wx, wy, wz);
-                    let ic = dc.round() as i32;
-                    let ir = dr.round() as i32;
-                    let ifr = df.round() as i32;
-                    if ifr >= 0
-                        && ir >= 0
-                        && ic >= 0
-                        && (ifr as usize) < dose_grid.shape()[0]
-                        && (ir as usize) < dose_grid.shape()[1]
-                        && (ic as usize) < dose_grid.shape()[2]
-                    {
-                        dose_slice[[y, x]] = dose_grid[[ifr as usize, ir as usize, ic as usize]];
-                        covered[y * width + x] = true;
-                    }
-                }
+            if width > 0 && height > 0 {
+                dose_flat
+                    .par_chunks_mut(width)
+                    .zip(covered.par_chunks_mut(width))
+                    .enumerate()
+                    .try_for_each(|(y, (dose_row, covered_row))| {
+                        check_cancel(cancel)?;
+                        for (x, (dose_cell, covered_cell)) in
+                            dose_row.iter_mut().zip(covered_row.iter_mut()).enumerate()
+                        {
+                            let (c_ct, r_ct, s_ct) = match orientation {
+                                Orientation::Axial => (x as f64, y as f64, idx as f64),
+                                Orientation::Coronal => (
+                                    x as f64,
+                                    idx as f64,
+                                    (dicom_data.slice_count - 1 - y) as f64,
+                                ),
+                                Orientation::Sagittal => (
+                                    idx as f64,
+                                    x as f64,
+                                    (dicom_data.slice_count - 1 - y) as f64,
+                                ),
+                            };
+                            let (wx, wy, wz) = ct_to_world(c_ct, r_ct, s_ct);
+                            let (dc, dr, df) = world_to_dose(wx, wy, wz);
+                            let ic = dc.round() as i32;
+                            let ir = dr.round() as i32;
+                            let ifr = df.round() as i32;
+                            if ifr >= 0
+                                && ir >= 0
+                                && ic >= 0
+                                && (ifr as usize) < dose_grid.shape()[0]
+                                && (ir as usize) < dose_grid.shape()[1]
+                                && (ic as usize) < dose_grid.shape()[2]
+                            {
+                                *dose_cell = dose_grid[[ifr as usize, ir as usize, ic as usize]];
+                                *covered_cell = true;
+                            }
+                        }
+                        Ok(())
+                    })?;
             }
+            let dose_slice = ndarray::Array2::from_shape_vec((height, width), dose_flat)
+                .map_err(|_| CoreError::Load("dose plane size mismatch".into()))?;
 
-            for &percentage in &inner.dose_percentages {
-                check_cancel(cancel)?;
-                let threshold = total_dose * (percentage / 100.0);
-                let color = isodose_color(percentage);
+            // 等剂量线：按百分比级别并行，输出保持级别顺序与级别内段顺序。
+            let per_level: Vec<Result<Vec<DoseContour2D>, CoreError>> = inner
+                .dose_percentages
+                .par_iter()
+                .map(|&percentage| {
+                    check_cancel(cancel)?;
+                    let threshold = total_dose * (percentage / 100.0);
+                    let color = isodose_color(percentage);
 
-                let ms = MarchingSquares { threshold };
-                let segments = ms.compute_with_cancel(&dose_slice, cancel)?;
-                for seg in segments {
-                    dose_contours.push(DoseContour2D {
-                        percentage,
-                        points: seg.chunks_exact(2).map(|p| [p[0], p[1]]).collect(),
-                        color,
-                    });
-                }
+                    let ms = MarchingSquares { threshold };
+                    let segments = ms.compute_with_cancel(&dose_slice, cancel)?;
+                    Ok(segments
+                        .into_iter()
+                        .map(|seg| DoseContour2D {
+                            percentage,
+                            points: seg.chunks_exact(2).map(|p| [p[0], p[1]]).collect(),
+                            color,
+                        })
+                        .collect())
+                })
+                .collect();
+            for level in per_level {
+                dose_contours.extend(level?);
             }
             dose_plane = Some(Arc::new(DosePlane {
                 width,
@@ -515,5 +532,158 @@ mod tests {
         ] {
             assert_eq!(isodose_color(percentage), color);
         }
+    }
+
+    /// 真实量级合成基准（非患者数据，不参与常规验证）：
+    /// `cargo test -p rtview-core --release --lib -- --ignored --nocapture bench_realistic`
+    #[test]
+    #[ignore]
+    fn bench_realistic_compute_slice_breakdown() {
+        use crate::dicom_parser::{DicomRoi, PlanMetadata, RoiContour};
+        use std::time::Instant;
+
+        fn synth(
+            width: usize,
+            height: usize,
+            slices: usize,
+            dose_slices: usize,
+            rois: usize,
+        ) -> DicomData {
+            let pixels = ndarray::Array3::from_shape_fn((slices, height, width), |(z, y, x)| {
+                (100 * (z % 100) + 10 * (y % 100) + (x % 100)) as i16
+            });
+            let dose = ndarray::Array3::from_shape_fn((dose_slices, height, width), |(z, y, x)| {
+                ((x + 2 * y + 3 * z) % 200) as f32
+            });
+            let roi_list: Vec<DicomRoi> = (0..rois)
+                .map(|r| {
+                    let radius = 30.0 + r as f32;
+                    let contours = (0..30)
+                        .map(|z| {
+                            let pts: Vec<f32> = (0..100)
+                                .flat_map(|i| {
+                                    let a = 2.0 * std::f32::consts::PI * (i as f32) / 100.0;
+                                    vec![
+                                        256.0 + radius * a.cos(),
+                                        256.0 + radius * a.sin(),
+                                        z as f32,
+                                    ]
+                                })
+                                .collect();
+                            RoiContour { points: pts }
+                        })
+                        .collect();
+                    DicomRoi {
+                        name: format!("ROI{r}"),
+                        number: r as i32 + 1,
+                        color: [(r * 7) as u8, 100, 200],
+                        contours,
+                    }
+                })
+                .collect();
+            DicomData {
+                patient_name: "Bench".into(),
+                patient_id: "BENCH-NOT-PATIENT".into(),
+                plan_name: "bench".into(),
+                slice_count: slices,
+                width,
+                height,
+                pixel_data: Arc::new(pixels),
+                rois: Arc::new(roi_list),
+                dose_grid: Some(Arc::new(dose)),
+                dose_maximum: Default::default(),
+                total_dose: 60.0,
+                pixel_spacing: (0.98, 0.98, 2.5),
+                origin: (-250.0, -250.0, -100.0),
+                frame_of_reference_uid: "bench.fridor".into(),
+                series_instance_uid: "bench.series".into(),
+                sop_instance_uids: std::collections::HashSet::new(),
+                ct_source_files: Vec::new(),
+                dose_origin: (-250.0, -250.0, -100.0),
+                dose_spacing: (0.98, 0.98, 2.5),
+                row_dir: (1.0, 0.0, 0.0),
+                col_dir: (0.0, 1.0, 0.0),
+                dose_row_dir: (1.0, 0.0, 0.0),
+                dose_col_dir: (0.0, 1.0, 0.0),
+                fractions: 1,
+                machine_id: "Bench".into(),
+                struct_uid: "bench.struct".into(),
+                plan_uid: "bench.plan".into(),
+                dose_uid: "bench.dose".into(),
+                ct_content_revision: "bench:ct-v1".into(),
+                content_revision: "bench:study-v1".into(),
+                rt_content_revisions: [
+                    Some("bench:bench.struct".into()),
+                    Some("bench:bench.plan".into()),
+                    Some("bench:bench.dose".into()),
+                ],
+                plan_metadata: Arc::new(PlanMetadata::default()),
+            }
+        }
+
+        fn time_slice(
+            data: &DicomData,
+            request: &SliceRequest,
+            slices: &[usize],
+        ) -> (f64, f64, f64) {
+            let cancel = AtomicBool::new(false);
+            let mut total = 0f64;
+            let mut min = f64::MAX;
+            let mut max = f64::MIN;
+            for &index in slices {
+                let req = SliceRequest {
+                    slice_index: index,
+                    ..request.clone()
+                };
+                let start = Instant::now();
+                let result = compute_slice(data, &req, &cancel).unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(&result);
+                total += ms;
+                min = min.min(ms);
+                max = max.max(ms);
+            }
+            let n = slices.len() as f64;
+            (total / n, min, max)
+        }
+
+        // 真实量级：512x512 CT x200 层，RTDOSE 512x512 x120，20 个 ROI 各 30 轮廓 x100 点。
+        let data = synth(512, 512, 200, 120, 20);
+        let ids: Vec<RoiId> = data.rois.iter().map(|roi| data.roi_id(roi)).collect();
+        let slices: Vec<usize> = (0..50).map(|i| i * 4 % 200).collect();
+        let base = SliceRequest {
+            orientation: Orientation::Axial,
+            slice_index: 0,
+            window_center: 40.0,
+            window_width: 400.0,
+            visible_rois: vec![],
+            dose_percentages: vec![],
+        };
+
+        println!("fixture=synthetic-realistic CT=512x512x200 dose=512x512x120 rois=20x30x100");
+        let (avg, min, max) = time_slice(&data, &base, &slices);
+        println!("ct_only            avg={avg:.2}ms min={min:.2} max={max:.2}");
+
+        let with_rois = SliceRequest {
+            visible_rois: ids.clone(),
+            ..base.clone()
+        };
+        let (avg, min, max) = time_slice(&data, &with_rois, &slices);
+        println!("ct+roi             avg={avg:.2}ms min={min:.2} max={max:.2}");
+
+        let with_dose = SliceRequest {
+            dose_percentages: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0],
+            ..base.clone()
+        };
+        let (avg, min, max) = time_slice(&data, &with_dose, &slices);
+        println!("ct+dose(7)         avg={avg:.2}ms min={min:.2} max={max:.2}");
+
+        let full = SliceRequest {
+            visible_rois: ids,
+            dose_percentages: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0],
+            ..base
+        };
+        let (avg, min, max) = time_slice(&data, &full, &slices);
+        println!("ct+roi+dose(7)     avg={avg:.2}ms min={min:.2} max={max:.2}");
     }
 }

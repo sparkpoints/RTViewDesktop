@@ -1,11 +1,11 @@
+use crate::image_decode::decode_image_into;
+use crate::revision::{file_revision, read_object};
 use crate::{check_cancel, CoreError, Rgb};
 use dicom::dictionary_std::tags;
 use dicom::object::{DefaultDicomObject, InMemDicomObject};
 use dicom::pixeldata::{ConvertOptions, ModalityLutOption, PixelDecoder};
 use ndarray::Array3;
 use sha2::{Digest, Sha256};
-use crate::revision::{file_revision, read_object};
-use crate::image_decode::decode_image_into;
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc, Mutex, Weak};
 use std::time::Instant;
@@ -106,23 +106,23 @@ pub struct DicomData {
     pub rois: Arc<Vec<DicomRoi>>,
     pub dose_grid: Option<Arc<Array3<f32>>>, // Dose in Gy
     pub(crate) dose_maximum: Arc<Mutex<DoseMaximum>>,
-    pub total_dose: f32,                     // Used for percentage calculation
-    pub pixel_spacing: (f64, f64, f64),      // CT dx, dy, dz
-    pub origin: (f64, f64, f64),             // CT ImagePositionPatient
-    pub frame_of_reference_uid: String,       // CT FrameOfReferenceUID
-    pub series_instance_uid: String,          // CT SeriesInstanceUID
+    pub total_dose: f32,                // Used for percentage calculation
+    pub pixel_spacing: (f64, f64, f64), // CT dx, dy, dz
+    pub origin: (f64, f64, f64),        // CT ImagePositionPatient
+    pub frame_of_reference_uid: String, // CT FrameOfReferenceUID
+    pub series_instance_uid: String,    // CT SeriesInstanceUID
     pub sop_instance_uids: std::collections::HashSet<String>, // CT slice SOPInstanceUIDs
-    pub dose_origin: (f64, f64, f64),        // RTDOSE ImagePositionPatient
-    pub dose_spacing: (f64, f64, f64),       // RTDOSE PixelSpacing / FrameOffset
-    pub row_dir: (f64, f64, f64),            // ImageOrientationPatient row direction
-    pub col_dir: (f64, f64, f64),            // ImageOrientationPatient column direction
-    pub dose_row_dir: (f64, f64, f64),       // RTDOSE ImageOrientationPatient row direction
-    pub dose_col_dir: (f64, f64, f64),       // RTDOSE ImageOrientationPatient column direction
-    pub fractions: i32,                      // NumberOfFractionsPlanned
-    pub machine_id: String,                  // TreatmentMachineName
-    pub struct_uid: String,                  // 当前使用的 RTSTRUCT SOPInstanceUID
-    pub plan_uid: String,                    // 当前使用的 RTPLAN SOPInstanceUID
-    pub dose_uid: String,                    // 当前使用的 RTDOSE SOPInstanceUID（无则为空）
+    pub dose_origin: (f64, f64, f64),   // RTDOSE ImagePositionPatient
+    pub dose_spacing: (f64, f64, f64),  // RTDOSE PixelSpacing / FrameOffset
+    pub row_dir: (f64, f64, f64),       // ImageOrientationPatient row direction
+    pub col_dir: (f64, f64, f64),       // ImageOrientationPatient column direction
+    pub dose_row_dir: (f64, f64, f64),  // RTDOSE ImageOrientationPatient row direction
+    pub dose_col_dir: (f64, f64, f64),  // RTDOSE ImageOrientationPatient column direction
+    pub fractions: i32,                 // NumberOfFractionsPlanned
+    pub machine_id: String,             // TreatmentMachineName
+    pub struct_uid: String,             // 当前使用的 RTSTRUCT SOPInstanceUID
+    pub plan_uid: String,               // 当前使用的 RTPLAN SOPInstanceUID
+    pub dose_uid: String,               // 当前使用的 RTDOSE SOPInstanceUID（无则为空）
     pub(crate) ct_source_files: Vec<(PathBuf, String)>,
     pub(crate) plan_metadata: Arc<PlanMetadata>,
     pub rt_content_revisions: [Option<String>; 3],
@@ -384,18 +384,30 @@ impl DicomData {
         check_cancel(cancel)?;
         let grid = self.dose_grid.as_ref().ok_or(CoreError::NoDose)?;
         {
-            let cached = self.dose_maximum.lock().unwrap_or_else(|error| error.into_inner());
-            if cached.grid.upgrade().is_some_and(|previous| Arc::ptr_eq(&previous, grid)) {
+            let cached = self
+                .dose_maximum
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if cached
+                .grid
+                .upgrade()
+                .is_some_and(|previous| Arc::ptr_eq(&previous, grid))
+            {
                 return Ok(cached.value);
             }
         }
         let mut value = 0.0f32;
         for (index, &dose) in grid.iter().enumerate() {
-            if index % 4096 == 0 { check_cancel(cancel)?; }
+            if index % 4096 == 0 {
+                check_cancel(cancel)?;
+            }
             value = value.max(dose);
         }
         check_cancel(cancel)?;
-        *self.dose_maximum.lock().unwrap_or_else(|error| error.into_inner()) = DoseMaximum {
+        *self
+            .dose_maximum
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = DoseMaximum {
             grid: Arc::downgrade(grid),
             value,
         };
@@ -475,7 +487,9 @@ fn validate_dose_geometry(
         || position.len() != 3
         || position.iter().any(|value| !value.is_finite())
         || spacing.len() != 2
-        || spacing.iter().any(|value| !value.is_finite() || *value <= 0.0)
+        || spacing
+            .iter()
+            .any(|value| !value.is_finite() || *value <= 0.0)
         || orientation.len() != 6
         || orientation.iter().any(|value| !value.is_finite())
         || frame_offsets.len() != frames
@@ -560,17 +574,21 @@ fn validate_rtstruct_image_references(
                 .items()
                 .ok_or_else(|| CoreError::Load("所选 RTSTRUCT 的影像 study 引用无效。".into()))?;
             if studies.is_empty() {
-                return Err(CoreError::Load("所选 RTSTRUCT 的影像 study 引用为空。".into()));
+                return Err(CoreError::Load(
+                    "所选 RTSTRUCT 的影像 study 引用为空。".into(),
+                ));
             }
             for study in studies {
-                let series_sequence = study
-                    .element(series_sequence_tag)
-                    .map_err(|_| CoreError::Load("所选 RTSTRUCT 的影像 study 缺少 series 引用。".into()))?;
-                let series = series_sequence
-                    .items()
-                    .ok_or_else(|| CoreError::Load("所选 RTSTRUCT 的影像 series 引用无效。".into()))?;
+                let series_sequence = study.element(series_sequence_tag).map_err(|_| {
+                    CoreError::Load("所选 RTSTRUCT 的影像 study 缺少 series 引用。".into())
+                })?;
+                let series = series_sequence.items().ok_or_else(|| {
+                    CoreError::Load("所选 RTSTRUCT 的影像 series 引用无效。".into())
+                })?;
                 if series.is_empty() {
-                    return Err(CoreError::Load("所选 RTSTRUCT 的影像 series 引用为空。".into()));
+                    return Err(CoreError::Load(
+                        "所选 RTSTRUCT 的影像 series 引用为空。".into(),
+                    ));
                 }
                 for series_item in series {
                     let series_uid = elem_str_item(series_item, series_uid_tag);
@@ -580,7 +598,12 @@ fn validate_rtstruct_image_references(
                         ));
                     }
                     let before = referenced_sop_uids.len();
-                    collect_contour_image_refs(series_item, contour_image_tag, sop_uid_tag, &mut referenced_sop_uids)?;
+                    collect_contour_image_refs(
+                        series_item,
+                        contour_image_tag,
+                        sop_uid_tag,
+                        &mut referenced_sop_uids,
+                    )?;
                     if referenced_sop_uids.len() == before {
                         return Err(CoreError::Load(
                             "所选 RTSTRUCT 的影像 series 缺少 ContourImageSequence。".into(),
@@ -595,21 +618,30 @@ fn validate_rtstruct_image_references(
             "所选 RTSTRUCT 必须引用唯一的 FrameOfReference。".into(),
         ));
     }
-    if frame_uids.iter().next().is_none_or(|uid| uid != expected_frame_uid) {
+    if frame_uids
+        .iter()
+        .next()
+        .is_none_or(|uid| uid != expected_frame_uid)
+    {
         return Err(CoreError::Load(
             "所选 RTSTRUCT 与影像序列的 FrameOfReference 不一致。".into(),
         ));
     }
     if let Ok(sequence) = obj.element(tags::STRUCTURE_SET_ROI_SEQUENCE) {
-        let items = sequence.items()
-            .ok_or_else(|| CoreError::Load("所选 RTSTRUCT 的 StructureSetROISequence 无效。".into()))?;
+        let items = sequence.items().ok_or_else(|| {
+            CoreError::Load("所选 RTSTRUCT 的 StructureSetROISequence 无效。".into())
+        })?;
         for item in items {
             let roi_frame_uid = elem_str_item(item, roi_frame_uid_tag);
             if roi_frame_uid.is_empty() {
-                return Err(CoreError::Load("所选 RTSTRUCT 的 ROI ReferencedFrameOfReferenceUID 缺失或无效。".into()));
+                return Err(CoreError::Load(
+                    "所选 RTSTRUCT 的 ROI ReferencedFrameOfReferenceUID 缺失或无效。".into(),
+                ));
             }
             if roi_frame_uid != expected_frame_uid {
-                return Err(CoreError::Load("所选 RTSTRUCT 的 ROI FrameOfReference 与影像序列不一致。".into()));
+                return Err(CoreError::Load(
+                    "所选 RTSTRUCT 的 ROI FrameOfReference 与影像序列不一致。".into(),
+                ));
             }
         }
     }
@@ -621,11 +653,16 @@ fn validate_rtstruct_image_references(
             .ok_or_else(|| CoreError::Load("所选 RTSTRUCT 的 ROIContourSequence 无效。".into()))?;
         for roi_item in roi_items {
             if let Ok(contours) = roi_item.element(contour_tag) {
-                let contour_items = contours
-                    .items()
-                    .ok_or_else(|| CoreError::Load("所选 RTSTRUCT 的 ContourSequence 无效。".into()))?;
+                let contour_items = contours.items().ok_or_else(|| {
+                    CoreError::Load("所选 RTSTRUCT 的 ContourSequence 无效。".into())
+                })?;
                 for contour in contour_items {
-                    collect_contour_image_refs(contour, contour_image_tag, sop_uid_tag, &mut referenced_sop_uids)?;
+                    collect_contour_image_refs(
+                        contour,
+                        contour_image_tag,
+                        sop_uid_tag,
+                        &mut referenced_sop_uids,
+                    )?;
                 }
             }
         }
@@ -654,7 +691,9 @@ fn collect_contour_image_refs(
         .items()
         .ok_or_else(|| CoreError::Load("所选 RTSTRUCT 的 ContourImageSequence 无效。".into()))?;
     if items.is_empty() {
-        return Err(CoreError::Load("所选 RTSTRUCT 的 ContourImageSequence 为空。".into()));
+        return Err(CoreError::Load(
+            "所选 RTSTRUCT 的 ContourImageSequence 为空。".into(),
+        ));
     }
     for item in items {
         let sop_uid = elem_str_item(item, sop_uid_tag);
@@ -677,7 +716,9 @@ fn validate_image_geometry(slices: &mut [ImageSliceMetadata]) -> Result<(), Core
         return Err(CoreError::Load("未找到有效的影像几何。".into()));
     };
     if slices.iter().any(|slice| !slice.geometry_valid) {
-        return Err(CoreError::Load("影像几何标签缺失或无效，无法安全加载。".into()));
+        return Err(CoreError::Load(
+            "影像几何标签缺失或无效，无法安全加载。".into(),
+        ));
     }
     if slices.iter().any(|slice| {
         slice.rows != first.rows
@@ -719,7 +760,11 @@ fn validate_image_geometry(slices: &mut [ImageSliceMetadata]) -> Result<(), Core
         ));
     }
 
-    slices.sort_by(|a, b| a.z_pos.partial_cmp(&b.z_pos).unwrap_or(std::cmp::Ordering::Equal));
+    slices.sort_by(|a, b| {
+        a.z_pos
+            .partial_cmp(&b.z_pos)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     for slice in &slices[1..] {
         if !close_enough(slice.x_pos, slices[0].x_pos, POSITION_TOLERANCE)
             || !close_enough(slice.y_pos, slices[0].y_pos, POSITION_TOLERANCE)
@@ -734,7 +779,11 @@ fn validate_image_geometry(slices: &mut [ImageSliceMetadata]) -> Result<(), Core
         }
         if slices.windows(2).any(|pair| {
             let gap = pair[1].z_pos - pair[0].z_pos;
-            !close_enough(gap, first_gap, POSITION_TOLERANCE.max(first_gap.abs() * 0.01))
+            !close_enough(
+                gap,
+                first_gap,
+                POSITION_TOLERANCE.max(first_gap.abs() * 0.01),
+            )
         }) {
             return Err(CoreError::Load("影像切片层间距不均匀。".into()));
         }
@@ -920,9 +969,7 @@ fn pick_rt<'a>(
             .iter()
             .find(|object| object.modality == modality && object.uid == *uid)
             .map(Some)
-            .ok_or_else(|| {
-                CoreError::Load(format!("未找到 UID 为 {uid} 的 {modality} 对象。"))
-            });
+            .ok_or_else(|| CoreError::Load(format!("未找到 UID 为 {uid} 的 {modality} 对象。")));
     }
     Ok(objects.iter().find(|object| object.modality == modality))
 }
@@ -930,48 +977,98 @@ fn pick_rt<'a>(
 pub(crate) fn select_rt_objects<'a>(
     objects: &'a [RtObjectInfo],
     selection: &RtSelection,
-) -> Result<(Option<&'a RtObjectInfo>, Option<&'a RtObjectInfo>, Option<&'a RtObjectInfo>), CoreError> {
+) -> Result<
+    (
+        Option<&'a RtObjectInfo>,
+        Option<&'a RtObjectInfo>,
+        Option<&'a RtObjectInfo>,
+    ),
+    CoreError,
+> {
     let mut uids = std::collections::HashSet::new();
-    if objects.iter().any(|object| object.uid.is_empty() || !uids.insert(&object.uid)) {
-        return Err(CoreError::Load("RT 对象缺少有效或唯一的 SOPInstanceUID。".into()));
+    if objects
+        .iter()
+        .any(|object| object.uid.is_empty() || !uids.insert(&object.uid))
+    {
+        return Err(CoreError::Load(
+            "RT 对象缺少有效或唯一的 SOPInstanceUID。".into(),
+        ));
     }
     let dose = match selection.dose_uid.as_deref() {
         Some("") => None,
         _ => pick_rt(objects, "RTDOSE", &selection.dose_uid)?,
     };
-    let plan_want = selection.plan_uid.clone().filter(|uid| !uid.is_empty())
-        .or_else(|| dose.map(|dose| dose.ref_plan_uid.clone()).filter(|uid| !uid.is_empty()));
+    let plan_want = selection
+        .plan_uid
+        .clone()
+        .filter(|uid| !uid.is_empty())
+        .or_else(|| {
+            dose.map(|dose| dose.ref_plan_uid.clone())
+                .filter(|uid| !uid.is_empty())
+        });
     let plan = pick_rt(objects, "RTPLAN", &plan_want)?;
-    let struct_want = selection.struct_uid.clone().filter(|uid| !uid.is_empty())
-        .or_else(|| plan.map(|plan| plan.ref_struct_uid.clone()).filter(|uid| !uid.is_empty()));
+    let struct_want = selection
+        .struct_uid
+        .clone()
+        .filter(|uid| !uid.is_empty())
+        .or_else(|| {
+            plan.map(|plan| plan.ref_struct_uid.clone())
+                .filter(|uid| !uid.is_empty())
+        });
     let structure = pick_rt(objects, "RTSTRUCT", &struct_want)?;
     Ok((dose, plan, structure))
 }
 
-fn validate_rt_reference(object: &RtObjectInfo, objects: &[RtObjectInfo], cancel: &AtomicBool) -> Result<(), CoreError> {
+fn validate_rt_reference(
+    object: &RtObjectInfo,
+    objects: &[RtObjectInfo],
+    cancel: &AtomicBool,
+) -> Result<(), CoreError> {
     let (obj, _) = read_object(&object.file_path, Some(&object.content_revision), cancel)?;
     if elem_str(&obj, tags::SOP_INSTANCE_UID) != object.uid {
-        return Err(CoreError::Load("所选 RT 对象在扫描后发生变化，请重新加载。".into()));
+        return Err(CoreError::Load(
+            "所选 RT 对象在扫描后发生变化，请重新加载。".into(),
+        ));
     }
     let (tag, modality, class, cached_reference) = match object.modality.as_str() {
-        "RTDOSE" => (tags::REFERENCED_RT_PLAN_SEQUENCE, "RTPLAN", "1.2.840.10008.5.1.4.1.1.481.5", &object.ref_plan_uid),
-        "RTPLAN" => (tags::REFERENCED_STRUCTURE_SET_SEQUENCE, "RTSTRUCT", "1.2.840.10008.5.1.4.1.1.481.3", &object.ref_struct_uid),
+        "RTDOSE" => (
+            tags::REFERENCED_RT_PLAN_SEQUENCE,
+            "RTPLAN",
+            "1.2.840.10008.5.1.4.1.1.481.5",
+            &object.ref_plan_uid,
+        ),
+        "RTPLAN" => (
+            tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
+            "RTSTRUCT",
+            "1.2.840.10008.5.1.4.1.1.481.3",
+            &object.ref_struct_uid,
+        ),
         _ => return Ok(()),
     };
     let Ok(sequence) = obj.element(tag) else {
         if cached_reference.is_empty() {
             return Ok(());
         }
-        return Err(CoreError::Load("所选 RT 对象在扫描后发生变化，请重新加载。".into()));
+        return Err(CoreError::Load(
+            "所选 RT 对象在扫描后发生变化，请重新加载。".into(),
+        ));
     };
-    let items = sequence.items().filter(|items| items.len() == 1)
-        .ok_or_else(|| CoreError::Load("RT 引用序列无效、为空或引用多个对象，当前不受支持。".into()))?;
+    let items = sequence
+        .items()
+        .filter(|items| items.len() == 1)
+        .ok_or_else(|| {
+            CoreError::Load("RT 引用序列无效、为空或引用多个对象，当前不受支持。".into())
+        })?;
     let uid = elem_str_item(&items[0], tags::REFERENCED_SOP_INSTANCE_UID);
     if uid.is_empty() || elem_str_item(&items[0], tags::REFERENCED_SOP_CLASS_UID) != class {
-        return Err(CoreError::Load("RT 引用缺少有效的 SOPInstanceUID 或 SOPClassUID。".into()));
+        return Err(CoreError::Load(
+            "RT 引用缺少有效的 SOPInstanceUID 或 SOPClassUID。".into(),
+        ));
     }
     if &uid != cached_reference {
-        return Err(CoreError::Load("所选 RT 对象在扫描后发生变化，请重新加载。".into()));
+        return Err(CoreError::Load(
+            "所选 RT 对象在扫描后发生变化，请重新加载。".into(),
+        ));
     }
     pick_rt(objects, modality, &Some(uid))?;
     Ok(())
@@ -1042,8 +1139,15 @@ impl DicomParser {
         selection: &RtSelection,
         cancel: &AtomicBool,
     ) -> Result<DicomData, CoreError> {
-        self.load_internal(folder_path, selection, None, cancel, &RtReuse::default(), &mut LoadCounts::default())
-            .map(|(data, _)| data)
+        self.load_internal(
+            folder_path,
+            selection,
+            None,
+            cancel,
+            &RtReuse::default(),
+            &mut LoadCounts::default(),
+        )
+        .map(|(data, _)| data)
     }
 
     /// 初次扫描同时返回 RT 清单，避免 StudySession 另扫描一遍 CT 文件。
@@ -1054,7 +1158,12 @@ impl DicomParser {
     ) -> Result<(DicomData, Vec<RtObjectInfo>, LoadCounts), CoreError> {
         let mut counts = LoadCounts::default();
         let (data, objects) = self.load_internal(
-            folder_path, &RtSelection::default(), None, cancel, &RtReuse::default(), &mut counts,
+            folder_path,
+            &RtSelection::default(),
+            None,
+            cancel,
+            &RtReuse::default(),
+            &mut counts,
         )?;
         Ok((data, objects, counts))
     }
@@ -1070,8 +1179,15 @@ impl DicomParser {
         reuse: &RtReuse,
         counts: &mut LoadCounts,
     ) -> Result<DicomData, CoreError> {
-        self.load_internal(folder_path, selection, Some((previous, objects)), cancel, reuse, counts)
-            .map(|(data, _)| data)
+        self.load_internal(
+            folder_path,
+            selection,
+            Some((previous, objects)),
+            cancel,
+            reuse,
+            counts,
+        )
+        .map(|(data, _)| data)
     }
 
     fn load_internal(
@@ -1090,76 +1206,178 @@ impl DicomParser {
         let mut patient_name = "Unknown".to_string();
         let mut patient_id = "Unknown".to_string();
 
-
         if let Some((previous, objects)) = cached {
             rt_objects = objects.to_vec();
             patient_name = previous.patient_name.clone();
             patient_id = previous.patient_id.clone();
         } else {
-            for entry in WalkDir::new(folder_path).into_iter().filter_map(|e| e.ok()) {
-                check_cancel(cancel)?;
-                if entry.file_type().is_file() {
-                    if let Ok((obj, source_revision)) = read_object(entry.path(), None, cancel) {
-                        let sop_class = obj
-                            .element(tags::SOP_CLASS_UID)
-                            .ok()
-                            .and_then(|e| e.to_str().ok())
-                            .unwrap_or_else(|| "Unknown".into());
+            // 扫描并行化：目录遍历保持串行（开销低），逐文件 open+SHA256+解析/分类
+            // 交给 ≤4 个工作线程；结果按发现顺序归位，保证 patient_name 取首个影像
+            // 文件、RT 对象顺序与串行版本一致（select_rt_objects 回退取首个 RT 对象）。
+            let paths: Vec<std::path::PathBuf> = WalkDir::new(folder_path)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+                .map(|e| e.into_path())
+                .collect();
+            check_cancel(cancel)?;
+            if !paths.is_empty() {
+                enum ScanItem {
+                    Image {
+                        metadata: ImageSliceMetadata,
+                        patient_name: String,
+                        patient_id: String,
+                    },
+                    Rt(RtObjectInfo),
+                }
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(4)
+                    .min(paths.len());
+                let batch = paths.len().div_ceil(workers);
+                let mut slots: Vec<Option<Result<Option<ScanItem>, CoreError>>> =
+                    (0..paths.len()).map(|_| None).collect();
+                std::thread::scope(|scope| {
+                    let mut jobs = Vec::new();
+                    for (worker_base, chunk) in paths.chunks(batch).enumerate() {
+                        jobs.push(scope.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for (offset, path) in chunk.iter().enumerate() {
+                                let index = worker_base * batch + offset;
+                                if let Err(error) = check_cancel(cancel) {
+                                    out.push((index, Err(error)));
+                                    break;
+                                }
+                                // 保持串行语义：无法解析的文件静默跳过。
+                                let scanned = match read_object(path, None, cancel) {
+                                    Ok((obj, source_revision)) => {
+                                        let sop_class = obj
+                                            .element(tags::SOP_CLASS_UID)
+                                            .ok()
+                                            .and_then(|e| e.to_str().ok())
+                                            .unwrap_or_else(|| "Unknown".into());
 
-                        if sop_class == "1.2.840.10008.5.1.4.1.1.2"
-                            || sop_class == "1.2.840.10008.5.1.4.1.1.4"
-                        {
-                            if patient_name == "Unknown" {
-                                patient_name = obj
-                                    .element(tags::PATIENT_NAME)
-                                    .ok()
-                                    .and_then(|e| e.to_str().ok())
-                                    .unwrap_or_else(|| "Unknown".into())
-                                    .to_string();
-                                patient_id = obj
-                                    .element(tags::PATIENT_ID)
-                                    .ok()
-                                    .and_then(|e| e.to_str().ok())
-                                    .unwrap_or_else(|| "Unknown".into())
-                                    .to_string();
+                                        if sop_class == "1.2.840.10008.5.1.4.1.1.2"
+                                            || sop_class == "1.2.840.10008.5.1.4.1.1.4"
+                                        {
+                                            let patient_name = obj
+                                                .element(tags::PATIENT_NAME)
+                                                .ok()
+                                                .and_then(|e| e.to_str().ok())
+                                                .unwrap_or_else(|| "Unknown".into())
+                                                .to_string();
+                                            let patient_id = obj
+                                                .element(tags::PATIENT_ID)
+                                                .ok()
+                                                .and_then(|e| e.to_str().ok())
+                                                .unwrap_or_else(|| "Unknown".into())
+                                                .to_string();
+
+                                            match image_slice_metadata(path, &obj, source_revision)
+                                            {
+                                                Ok(mut metadata) => {
+                                                    metadata.object = Some(obj);
+                                                    Ok(Some(ScanItem::Image {
+                                                        metadata,
+                                                        patient_name,
+                                                        patient_id,
+                                                    }))
+                                                }
+                                                Err(error) => Err(error),
+                                            }
+                                        } else if sop_class == "1.2.840.10008.5.1.4.1.1.481.3" {
+                                            Ok(Some(ScanItem::Rt(build_rt_object_info(
+                                                path,
+                                                &obj,
+                                                "RTSTRUCT",
+                                                source_revision,
+                                            ))))
+                                        } else if sop_class == "1.2.840.10008.5.1.4.1.1.481.5" {
+                                            Ok(Some(ScanItem::Rt(build_rt_object_info(
+                                                path,
+                                                &obj,
+                                                "RTPLAN",
+                                                source_revision,
+                                            ))))
+                                        } else if sop_class == "1.2.840.10008.5.1.4.1.1.481.2" {
+                                            Ok(Some(ScanItem::Rt(build_rt_object_info(
+                                                path,
+                                                &obj,
+                                                "RTDOSE",
+                                                source_revision,
+                                            ))))
+                                        } else {
+                                            Ok(None)
+                                        }
+                                    }
+                                    Err(_) => Ok(None),
+                                };
+                                out.push((index, scanned));
                             }
-
-                            let mut metadata = image_slice_metadata(entry.path(), &obj, source_revision)?;
-                            metadata.object = Some(obj);
-                            slices_meta.push(metadata);
-                        } else if sop_class == "1.2.840.10008.5.1.4.1.1.481.3" {
-                            rt_objects.push(build_rt_object_info(entry.path(), &obj, "RTSTRUCT", source_revision));
-                        } else if sop_class == "1.2.840.10008.5.1.4.1.1.481.5" {
-                            rt_objects.push(build_rt_object_info(entry.path(), &obj, "RTPLAN", source_revision));
-                        } else if sop_class == "1.2.840.10008.5.1.4.1.1.481.2" {
-                            rt_objects.push(build_rt_object_info(entry.path(), &obj, "RTDOSE", source_revision));
+                            out
+                        }));
+                    }
+                    for job in jobs {
+                        let results = match job.join() {
+                            Ok(results) => results,
+                            Err(_) => {
+                                return Err(CoreError::Load("扫描线程异常退出。".into()));
+                            }
+                        };
+                        for (index, result) in results {
+                            slots[index] = Some(result);
+                        }
+                    }
+                    Ok::<(), CoreError>(())
+                })?;
+                check_cancel(cancel)?;
+                // 按发现顺序归位：patient_name 取首个非 Unknown 的影像文件，
+                // RT 对象保持目录顺序。
+                for slot in slots {
+                    let Some(result) = slot else {
+                        return Err(CoreError::Load("扫描线程异常退出。".into()));
+                    };
+                    if let Some(item) = result? {
+                        match item {
+                            ScanItem::Image {
+                                metadata,
+                                patient_name: name,
+                                patient_id: id,
+                            } => {
+                                if patient_name == "Unknown" {
+                                    patient_name = name;
+                                    patient_id = id;
+                                }
+                                slices_meta.push(metadata);
+                            }
+                            ScanItem::Rt(info) => rt_objects.push(info),
                         }
                     }
                 }
             }
         }
 
-
         if cached.is_none() {
             validate_image_series(&mut slices_meta)?;
         }
 
-        let (image_frame_uid, image_series_uid, image_sop_uids) = if let Some((previous, _)) = cached {
-            (
-                previous.frame_of_reference_uid.clone(),
-                previous.series_instance_uid.clone(),
-                previous.sop_instance_uids.clone(),
-            )
-        } else {
-            (
-                slices_meta[0].frame_of_reference_uid.clone(),
-                slices_meta[0].series_uid.clone(),
-                slices_meta
-                    .iter()
-                    .map(|slice| slice.sop_instance_uid.clone())
-                    .collect(),
-            )
-        };
+        let (image_frame_uid, image_series_uid, image_sop_uids) =
+            if let Some((previous, _)) = cached {
+                (
+                    previous.frame_of_reference_uid.clone(),
+                    previous.series_instance_uid.clone(),
+                    previous.sop_instance_uids.clone(),
+                )
+            } else {
+                (
+                    slices_meta[0].frame_of_reference_uid.clone(),
+                    slices_meta[0].series_uid.clone(),
+                    slices_meta
+                        .iter()
+                        .map(|slice| slice.sop_instance_uid.clone())
+                        .collect(),
+                )
+            };
 
         // 根据 selection 选出目标对象，按 DICOM-RT 引用链联动：
         //   RTDOSE --引用--> RTPLAN --引用--> RTSTRUCT
@@ -1167,11 +1385,16 @@ impl DicomParser {
         // dose 特殊规则：Some(空串) 表示明确不加载剂量。
         timing.lap("scan");
         let (dose_info, plan_info_obj, struct_info) = select_rt_objects(&rt_objects, selection)?;
-        for object in [dose_info, plan_info_obj, struct_info].into_iter().flatten() {
+        for object in [dose_info, plan_info_obj, struct_info]
+            .into_iter()
+            .flatten()
+        {
             validate_rt_reference(object, &rt_objects, cancel)?;
         }
         let (dose_info, plan_info_obj, struct_info) = (
-            dose_info.cloned(), plan_info_obj.cloned(), struct_info.cloned(),
+            dose_info.cloned(),
+            plan_info_obj.cloned(),
+            struct_info.cloned(),
         );
         if let Some(struct_info) = &struct_info {
             if !image_frame_uid.is_empty() {
@@ -1214,16 +1437,15 @@ impl DicomParser {
                 let cols = slices_meta[0].cols;
                 let slices = slices_meta.len();
 
-
                 let (volume, min_hu, max_hu) = decode_image_volume(&mut slices_meta, cancel)?;
                 counts.ct_decodes += slices as u64;
 
                 eprintln!("[诊断] 影像加载完成。HU 范围: [{}, {}]", min_hu, max_hu);
                 if min_hu > -500 {
                     eprintln!(
-                    "[警告] 检测到异常的高最小 HU 值 ({})，Rescale Intercept 可能未正确应用。",
-                    min_hu
-                );
+                        "[警告] 检测到异常的高最小 HU 值 ({})，Rescale Intercept 可能未正确应用。",
+                        min_hu
+                    );
                 }
 
                 let dz = if slices > 1 {
@@ -1279,7 +1501,11 @@ impl DicomParser {
                 [65, 105, 225],
             ];
             if let Some(struct_info) = &struct_info {
-                let (obj, _) = read_object(&struct_info.file_path, Some(&struct_info.content_revision), cancel)?;
+                let (obj, _) = read_object(
+                    &struct_info.file_path,
+                    Some(&struct_info.content_revision),
+                    cancel,
+                )?;
                 {
                     // 1. 建立 ROI 编号到名称的映射
                     let mut name_map = std::collections::HashMap::new();
@@ -1425,8 +1651,10 @@ impl DicomParser {
                     if let Ok(beam_seq) = obj.element(tags::BEAM_SEQUENCE) {
                         if let Some(items) = beam_seq.items() {
                             for beam in items {
-                                let points = beam.element(tags::CONTROL_POINT_SEQUENCE)
-                                    .ok().and_then(|element| element.items());
+                                let points = beam
+                                    .element(tags::CONTROL_POINT_SEQUENCE)
+                                    .ok()
+                                    .and_then(|element| element.items());
                                 let first = points.and_then(|items| items.first());
                                 beams.push(BeamInfo {
                                     number: elem_str_item(beam, tags::BEAM_NUMBER),
@@ -1434,8 +1662,14 @@ impl DicomParser {
                                     beam_type: elem_str_item(beam, tags::BEAM_TYPE),
                                     radiation_type: elem_str_item(beam, tags::RADIATION_TYPE),
                                     machine: elem_str_item(beam, tags::TREATMENT_MACHINE_NAME),
-                                    energy: first.map(|point| elem_str_item(point, tags::NOMINAL_BEAM_ENERGY)).unwrap_or_default(),
-                                    gantry_angle: first.map(|point| elem_str_item(point, tags::GANTRY_ANGLE)).unwrap_or_default(),
+                                    energy: first
+                                        .map(|point| {
+                                            elem_str_item(point, tags::NOMINAL_BEAM_ENERGY)
+                                        })
+                                        .unwrap_or_default(),
+                                    gantry_angle: first
+                                        .map(|point| elem_str_item(point, tags::GANTRY_ANGLE))
+                                        .unwrap_or_default(),
                                     control_points: points.map_or(0, |items| items.len()),
                                 });
                             }
@@ -1447,7 +1681,11 @@ impl DicomParser {
                 }
             }
             Arc::new(PlanMetadata {
-                label: plan_label, name: plan_display_name, machine: machine_id, fraction_groups, beams,
+                label: plan_label,
+                name: plan_display_name,
+                machine: machine_id,
+                fraction_groups,
+                beams,
             })
         };
         let plan_label = plan_metadata.label.clone();
@@ -1506,7 +1744,11 @@ impl DicomParser {
             total_dose = previous.total_dose;
         } else if let Some(dose_file) = &dose_info {
             {
-                let (obj, _) = read_object(&dose_file.file_path, Some(&dose_file.content_revision), cancel)?;
+                let (obj, _) = read_object(
+                    &dose_file.file_path,
+                    Some(&dose_file.content_revision),
+                    cancel,
+                )?;
                 let dose_units = elem_str(&obj, tags::DOSE_UNITS);
                 if !dose_units.eq_ignore_ascii_case("GY") {
                     return Err(CoreError::Load(
@@ -1514,7 +1756,9 @@ impl DicomParser {
                     ));
                 }
                 if !elem_str(&obj, tags::DOSE_TYPE).eq_ignore_ascii_case("PHYSICAL") {
-                    return Err(CoreError::Load("RTDOSE 的 DoseType 当前仅支持 PHYSICAL。".into()));
+                    return Err(CoreError::Load(
+                        "RTDOSE 的 DoseType 当前仅支持 PHYSICAL。".into(),
+                    ));
                 }
                 let dose_frame_uid = elem_str(&obj, tags::FRAME_OF_REFERENCE_UID);
                 if image_frame_uid.is_empty()
@@ -1527,9 +1771,8 @@ impl DicomParser {
                 }
 
                 // 提取并验证规则、正向、轴向剂量网格几何。
-                let invalid_geometry = || {
-                    CoreError::Load("RTDOSE 几何缺失、无效或当前不受支持。".into())
-                };
+                let invalid_geometry =
+                    || CoreError::Load("RTDOSE 几何缺失、无效或当前不受支持。".into());
                 let pos = obj
                     .element(tags::IMAGE_POSITION_PATIENT)
                     .ok()
@@ -1587,9 +1830,7 @@ impl DicomParser {
                     .map(|values| values[0])
                     .filter(|value| value.is_finite() && *value > 0.0)
                     .ok_or_else(|| {
-                        CoreError::Load(
-                            "RTDOSE 的 DoseGridScaling 缺失、无效或非正数。".into(),
-                        )
+                        CoreError::Load("RTDOSE 的 DoseGridScaling 缺失、无效或非正数。".into())
                     })?;
                 let bits_allocated = obj
                     .element(tags::BITS_ALLOCATED)
@@ -1605,7 +1846,9 @@ impl DicomParser {
                     .and_then(|element| element.to_int::<u16>().ok())
                     .filter(|representation| *representation == 0)
                     .ok_or_else(|| {
-                        CoreError::Load("RTDOSE 的 PixelRepresentation 当前仅支持无符号像素。".into())
+                        CoreError::Load(
+                            "RTDOSE 的 PixelRepresentation 当前仅支持无符号像素。".into(),
+                        )
                     })?;
                 let samples_per_pixel = obj
                     .element(tags::SAMPLES_PER_PIXEL)
@@ -1624,14 +1867,16 @@ impl DicomParser {
                     rows, cols, frames, bits_allocated, pixel_repr
                 );
 
-                let invalid_pixels = || {
-                    CoreError::Load("RTDOSE 像素布局、数量或解码结果无效。".into())
-                };
+                let invalid_pixels =
+                    || CoreError::Load("RTDOSE 像素布局、数量或解码结果无效。".into());
                 for (tag, expected) in [
                     (tags::BITS_STORED, bits_allocated),
                     (tags::HIGH_BIT, bits_allocated - 1),
                 ] {
-                    if obj.element(tag).ok().and_then(|element| element.to_int::<u16>().ok())
+                    if obj
+                        .element(tag)
+                        .ok()
+                        .and_then(|element| element.to_int::<u16>().ok())
                         != Some(expected)
                     {
                         return Err(invalid_pixels());
@@ -1643,9 +1888,14 @@ impl DicomParser {
                 // dicom-rs 0.9 的数值转换仅支持 8/16 位；32 位只接受原生小端像素，
                 // 禁止把压缩流或未知传输语法的 bytes 当作原始整数回退解析。
                 if bits_allocated == 32
-                    && !matches!(obj.meta().transfer_syntax(), "1.2.840.10008.1.2" | "1.2.840.10008.1.2.1")
+                    && !matches!(
+                        obj.meta().transfer_syntax(),
+                        "1.2.840.10008.1.2" | "1.2.840.10008.1.2.1"
+                    )
                 {
-                    return Err(CoreError::Load("32 位 RTDOSE 当前仅支持原生小端传输语法。".into()));
+                    return Err(CoreError::Load(
+                        "32 位 RTDOSE 当前仅支持原生小端传输语法。".into(),
+                    ));
                 }
                 counts.dose_decodes += 1;
                 let pixels = obj.decode_pixel_data().map_err(|_| invalid_pixels())?;
@@ -1662,13 +1912,19 @@ impl DicomParser {
                     return Err(invalid_pixels());
                 }
                 let raw_dose_vals: Vec<f64> = if bits_allocated == 32 {
-                    pixels.data().chunks_exact(4).map(|chunk| {
-                        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
-                    }).collect()
+                    pixels
+                        .data()
+                        .chunks_exact(4)
+                        .map(|chunk| {
+                            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
+                        })
+                        .collect()
                 } else {
-                    pixels.to_vec_with_options::<f64>(
-                        &ConvertOptions::new().with_modality_lut(ModalityLutOption::None),
-                    ).map_err(|_| invalid_pixels())?
+                    pixels
+                        .to_vec_with_options::<f64>(
+                            &ConvertOptions::new().with_modality_lut(ModalityLutOption::None),
+                        )
+                        .map_err(|_| invalid_pixels())?
                 };
                 if raw_dose_vals.len() != voxel_count {
                     return Err(invalid_pixels());
@@ -1680,7 +1936,9 @@ impl DicomParser {
                     }
                     let scaled = raw_dose_vals[index] * scaling;
                     if !scaled.is_finite() || scaled < 0.0 || scaled > f32::MAX as f64 {
-                        return Err(CoreError::Load("RTDOSE 缩放后的剂量超出有效数值范围。".into()));
+                        return Err(CoreError::Load(
+                            "RTDOSE 缩放后的剂量超出有效数值范围。".into(),
+                        ));
                     }
                     *value = scaled as f32;
                     total_dose = total_dose.max(*value);
@@ -1692,7 +1950,6 @@ impl DicomParser {
                 );
             }
         }
-
 
         // 计划名优先级：RTPlanName/Label > 结构集标签 > 默认值
         let final_plan_name = if !plan_display_name.is_empty() {
@@ -1713,10 +1970,17 @@ impl DicomParser {
             || ct_content_revision(&slices_meta),
             |(previous, _)| previous.ct_content_revision.clone(),
         );
-        let rt_revisions = [struct_info.as_ref(), plan_info_obj.as_ref(), dose_info.as_ref()]
-            .map(|object| object.map(|object| object.content_revision.clone()));
+        let rt_revisions = [
+            struct_info.as_ref(),
+            plan_info_obj.as_ref(),
+            dose_info.as_ref(),
+        ]
+        .map(|object| object.map(|object| object.content_revision.clone()));
         let content_revision = data_content_revision(
-            &ct_revision, struct_info.as_ref(), plan_info_obj.as_ref(), dose_info.as_ref(),
+            &ct_revision,
+            struct_info.as_ref(),
+            plan_info_obj.as_ref(),
+            dose_info.as_ref(),
         );
         timing.lap("rtdose");
         timing.total();
