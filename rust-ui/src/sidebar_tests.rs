@@ -38,7 +38,7 @@ fn setup_sidebar(cx: &mut TestAppContext, demo: bool) -> (AnyWindowHandle, Entit
                 let study = loaded(StudySession::demo(), &AtomicBool::new(false)).unwrap();
                 view.receive(Event::Loaded(ticket, Ok(study)), cx);
             }
-            view.workspace.set_layout(Mode::AxialFocus);
+            view.workspace.set_layout(Mode::ImageSingle);
             cx.notify();
         });
         window.render_frame(cx);
@@ -105,7 +105,6 @@ fn patient_sidebar_roi_image_column_keeps_default_visibility_and_shared_scroll(
         });
         window.render_frame(cx);
         let data = desktop.read(cx).data.as_ref().unwrap().clone();
-        window.click("sidebar-display", cx);
         assert_eq!(
             desktop.read(cx).workspace.sidebar_tab,
             SidebarTab::DisplaySet
@@ -488,16 +487,15 @@ fn ui_polish_roi_names_only_disambiguate_duplicates_and_keep_original_identity(
 }
 
 #[gpui_kit::test]
-fn ui_polish_toolbar_groups_views_and_window_enter(cx: &mut TestAppContext) {
+fn ui_polish_toolbar_groups_and_window_enter(cx: &mut TestAppContext) {
     let (handle, desktop) = setup_sidebar(cx, true);
     cx.update_window(handle, |_, window, cx| {
         assert!(window.try_find("wl-apply").is_none());
-        let actions = ["import", "cancel", "view-2d", "view-dvh", "select"]
+        let actions = ["import", "close", "select", "zoom", "pan", "window"]
             .map(|id| window.find(id).bounds().origin.x);
         assert!(actions.windows(2).all(|pair| pair[0] < pair[1]));
         for (group, ids) in [
-            ("toolbar-file", vec!["import", "cancel"]),
-            ("toolbar-views", vec!["view-2d", "view-dvh"]),
+            ("toolbar-file", vec!["import", "close"]),
             ("toolbar-tools", vec!["select", "zoom", "pan"]),
             (
                 "toolbar-window",
@@ -510,10 +508,14 @@ fn ui_polish_toolbar_groups_views_and_window_enter(cx: &mut TestAppContext) {
                 assert!(child.origin.x >= bounds.origin.x && child.right() <= bounds.right());
             }
         }
-        window.click("view-dvh", cx);
+        desktop.update(cx, |view, cx| {
+            view.menu_command(crate::menus::MenuCommand::ViewDvh, window, cx);
+        });
         assert_eq!(desktop.read(cx).workspace.layout, Mode::Dvh);
-        window.click("view-2d", cx);
-        assert_eq!(desktop.read(cx).workspace.layout, Mode::Image);
+        desktop.update(cx, |view, cx| {
+            view.menu_command(crate::menus::MenuCommand::View2D, window, cx);
+        });
+        assert_eq!(desktop.read(cx).workspace.layout, Mode::ImageStack);
         window.click("zoom", cx);
         assert!(desktop.read(cx).tool == super::Tool::Zoom);
         window.click("pan", cx);
@@ -737,7 +739,6 @@ fn dose_radios_only_change_units_and_module_panel_keeps_unsubmitted_draft(cx: &m
             view.dose_inputs[0].update(cx, |input, cx| input.set_value("37.5", window, cx));
             view.dose_display_key
         });
-        window.click("sidebar-display", cx);
         window.render_frame(cx);
         let view = desktop.read(cx);
         assert_eq!(view.dose_inputs[0].read(cx).value().as_str(), "37.5");

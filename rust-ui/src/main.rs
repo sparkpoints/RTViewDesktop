@@ -8,7 +8,8 @@ use rtview_desktop::{
         ClosePatient, Desktop, Import, Quit, Reset, RevealModuleDvh, RevealModuleExport,
         RevealModuleIsodose, RevealModulePlan, RevealModuleSpatial, RevealModuleStructures,
         RevealModuleWash, RevealModuleWindow, ToggleInspector, ToggleSidebar, TreeClear, TreeDown,
-        TreeLeft, TreeRight, TreeSelect, TreeUp, View2D, View3D, ViewAxial, ViewDoseDvh, ViewDvh,
+        TreeLeft, TreeRight, TreeSelect, TreeUp, View2D, View2DSingle, View3D, ViewDoseDvh,
+        ViewDvh,
     },
     menus, settings,
 };
@@ -73,7 +74,7 @@ fn main() {
                 // 面板开关、补齐布局切换与模块 reveal 快捷键。
                 KeyBinding::new("cmd-b", ToggleSidebar, None),
                 KeyBinding::new("cmd-i", ToggleInspector, None),
-                KeyBinding::new("cmd-4", ViewAxial, None),
+                KeyBinding::new("cmd-4", View2DSingle, None),
                 KeyBinding::new("cmd-5", ViewDoseDvh, None),
                 KeyBinding::new("cmd-shift-1", RevealModulePlan, None),
                 KeyBinding::new("cmd-shift-2", RevealModuleStructures, None),

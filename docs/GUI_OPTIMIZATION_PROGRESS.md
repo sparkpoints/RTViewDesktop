@@ -3,7 +3,7 @@
 > 计划：[`GUI_OPTIMIZATION_PLAN.md`](./GUI_OPTIMIZATION_PLAN.md)（P1 → P3 → P2 → P4）
 > 分支：`GUIOpti`（基于 `v1.1`）
 > 本文档记录各阶段「已做 / 未做 / 当前错误 / 接手指引」，随进度更新。
-> 最后更新：2026-12-16
+> 最后更新：2026-12-17
 
 ## 总览
 
@@ -19,6 +19,7 @@
 | P4 数据管理增强 | ✅ 完成（P4-1/P4-2/P4-3 代码 + 测试全绿） | 导入队列与进度、加载结果过期校验、多患者列表；见下「P4 已做项」 |
 | P5 侧栏数据树与 ROI 编辑 | ✅ 完成（代码 + 测试全绿） | RustStation 式平铺树（CT/RP/RD/RS + 复选框）、ROI 复制/删除内存工作副本、菜单模块开关、删除 Data 页、信息保护；见下「P5 已做项」 |
 | 侧栏数据树重组（分组层级） | ✅ 完成（代码 + 测试全绿） | CT→RS→RD→RP 分组层级 + 引导线，选中信息右移计划信息面板，左树保持简洁；见下「侧栏数据树重组已做项」 |
+| 工作区重构（2D/DVH/3D/SFRT） | ✅ 完成（代码 + 测试全绿） | 四页签取代概览，布局/剂量布局菜单合并（页面 1/2/3 预设 + 最大化/还原），工具栏下移紧凑化，图层 x/y/z 坐标显示，左栏去「患者」头；见下「工作区重构已做项」 |
 
 ## 当前状态（2026-12-16）
 
@@ -264,6 +265,29 @@
 3. **Up/Down 按可见行步进**：标准树导航语义，可跨分组边界（分组各仅一个子节点时同级步进无法跨组）；Left/Right 保留收起/展开/升降层级语义。
 4. **左树简洁、信息右移**：对象行仅人类可读 label + 加载态（UID/路径隐藏，沿用 P5 决策 2）；选中行关键信息在右侧「计划信息」面板动态显示，只读派生自 `tree_focus` + `objects`，无新增状态、无缓存失效边界变化。
 5. **引导线实现**：每层级 `div().w(px(12.)).self_stretch()` 容器居中 1px `bg(rgb(0x2f3d4d))` 竖线；引导线 div 不经 `test_support` 包裹，无需 ID；行 div 仍保留 `.id(row_id)`。
+
+## 工作区重构已做项（2026-12-17，代码 + 测试全绿；2D/DVH/3D/SFRT 工作区 + 布局菜单合并 + 工具栏下移）
+
+### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `rust-ui/src/workspace.rs` | ① `WorkspaceTab`：删 `Overview`、增 `Sfrt`；`ALL` = 2D(`workspace-2d`)/DVH(`workspace-dvh`)/3D(`workspace-3d`)/SFRT(`workspace-sfrt`)；持久化键稳定：`structures`/`dose`/`3d` 不变，新增 `sfrt`。② `ViewerLayout`：删 `Image`/`AxialFocus`，增 `ImageStack`（页面 1：横断面 + 矢/冠并排）/`ImageRow`（页面 2：三均分）/`ImageSingle`（页面 3：单窗口平面跳转）。③ `WorkspaceState` 新增 `single_axis` 与 `set_single_axis`（0..2 钳制，重置 maximized/compact_panel）；默认 tab=`Structures`、布局=`ImageStack`。④ `visible_viewers`：ImageStack/ImageRow 三平面全显，ImageSingle 仅显 `single_axis`。 |
+| `rust-ui/src/menus.rs` | ① Workspace 子菜单 = 2D/DVH/3D/SFRT。② 「布局」+「剂量布局」合并为单一「布局」子菜单：页面 1/页面 2/页面 3（2D）+ 3D/DVH/影像+DVH + 剂量方向（垂直/水平，仅 DoseDvh 下启用）+ 剂量影像（轴位/三视图）。③ 删 `WorkspaceOverview`/`ViewAxial`，增 `WorkspaceSfrt`/`View2DRow`/`View2DSingle`；菜单索引测试同步更新。 |
+| `rust-ui/src/app.rs` | ① `actions!`/`menu_command`：`View2D`→ImageStack、`View2DRow`→ImageRow、`View2DSingle`→ImageSingle。② body 渲染：Sfrt 页签→`sfrt_panel` 占位；maximized 优先于布局；ImageStack/ImageRow 纯 flex（无 ResizableState），ImageSingle→`image_single`（平面跳转按钮 `single-axis-0..2`）。③ 工具栏：cancel→close（关闭患者，id `close`），删 2D/DVH 视图按钮组（toolbar-views），WC/WW 输入 70→52px，整体下移到工作区之后；`workspace-toolbar` 外层 id 保留。④ `viewer_title` 增最大化/还原按钮（`maximize-image-{axis}`/`maximize-wireframe`/`maximize-dvh`），双击标题最大化保留。⑤ 侧栏删「患者」页签栏（数据树完全占据，`sidebar-display` 按钮不再渲染）。 |
+| `rust-ui/src/main.rs` | `cmd-4` 快捷键由 `ViewAxial` 改为 `View2DSingle`。 |
+| `rust-ui/src/slice_view.rs` | 影像左上角新增 x/y/z 体素坐标 overlay（既有标题下方 14px）。 |
+| `rust-ui/src/lang.rs` | 新增 3 条双语文案：最大化/还原/SFRT 占位说明。 |
+| `rust-ui/src/app_tests.rs` `sidebar_tests.rs` `slice_update_tests.rs` `settings.rs` | 测试适配（见下决策 5）。 |
+
+### 本轮关键决策记录（接手勿回退）
+
+1. **SFRT 为占位页**：本分支 rust-ui 未集成 SFRT 引擎（`sfrt-core/` 为独立 workspace 且有预存在编译错误）；SFRT 页签仅渲染占位文本 `sfrt-panel`。真正集成时替换 `sfrt_panel()` 即可，页签/菜单/快捷键链路已就位。
+2. **quad_* 实体保留为死状态**：`quad_rows`/`quad_top`/`quad_bottom` 仍在 `Desktop`/`new()`/ResetLayout 中，但渲染不再引用（ImageStack/ImageRow 为纯 flex）；不因未使用而回退，若恢复可拖拽四宫格布局可直接复用。
+3. **旧布局键回退**：`ViewerLayout::from_key` 对旧 `image`/`axial_focus` 返回 None→回退默认布局；`layout_overview` 行被忽略，`layout_sfrt` 缺失时取默认。旧 settings.conf 可正常读取。
+4. **`single_axis` 不持久化**：单窗口平面选择仅为会话状态（不写 settings.conf），避免启动即恢复到非默认平面。
+5. **测试适配**：① `sidebar-display` 按钮随「患者」页签栏删除——相关点击改为直接状态断言；② wireframe 最大化测试先切 3D 页签（wireframe 仅在 3D 页渲染），影像最大化回 2D 后切 DVH 验证清理；③ quad 拖拽尺寸断言删除（新布局无 resizable）；④ 全局替换 `Mode::Image`→`ImageStack`、`AxialFocus`→`ImageSingle`、`WorkspaceOverview`→`WorkspaceStructures`、`ViewAxial`→`View2DSingle`；⑤ settings 无效值回退测试改按 `WorkspaceTab::ALL` 定位 Dose 槽位（页签顺序变化使硬编码索引 2 失效）。
+6. **页签 id 变更**：`workspace-structures`→`workspace-2d`、`workspace-dose`→`workspace-dvh`、`workspace-overview` 移除、新增 `workspace-sfrt`；测试与菜单按新 id 引用。
 
 ## 关键决策（接手前必读）
 

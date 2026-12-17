@@ -304,6 +304,13 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("重置布局", "重置布局", "Reset layout"),
     ("收起侧栏", "收起侧栏", "Hide sidebar"),
     ("展开侧栏", "展开侧栏", "Show sidebar"),
+    ("最大化", "最大化", "Maximize"),
+    ("还原", "还原", "Restore"),
+    (
+        "SFRT 工作流尚未在本分支集成",
+        "SFRT 工作流尚未在本分支集成",
+        "SFRT workflow is not integrated in this branch",
+    ),
     ("检查器", "检查器", "Inspector"),
     ("恢复布局", "恢复布局", "Restore layout"),
     ("十字线", "十字线", "Crosshair"),

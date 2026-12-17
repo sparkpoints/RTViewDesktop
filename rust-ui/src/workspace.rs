@@ -1,42 +1,42 @@
 //! 工作区导航与布局只保存呈现状态，不持有医学数据或计算任务。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceTab {
-    Overview,
     Structures,
     Dose,
     ThreeD,
+    Sfrt,
 }
 
 impl WorkspaceTab {
     pub const ALL: [(Self, &'static str, &'static str); 4] = [
-        (Self::Overview, "workspace-overview", "概览"),
-        (Self::Structures, "workspace-structures", "结构"),
-        (Self::Dose, "workspace-dose", "剂量与 DVH"),
+        (Self::Structures, "workspace-2d", "2D"),
+        (Self::Dose, "workspace-dvh", "DVH"),
         (Self::ThreeD, "workspace-3d", "3D"),
+        (Self::Sfrt, "workspace-sfrt", "SFRT"),
     ];
 
     fn index(self) -> usize {
         match self {
-            Self::Overview => 0,
-            Self::Structures => 1,
-            Self::Dose => 2,
-            Self::ThreeD => 3,
+            Self::Structures => 0,
+            Self::Dose => 1,
+            Self::ThreeD => 2,
+            Self::Sfrt => 3,
         }
     }
 
     /// 偏好持久化用的稳定键名；改名会破坏旧 settings.conf 的恢复。
     pub fn key(self) -> &'static str {
         match self {
-            Self::Overview => "overview",
             Self::Structures => "structures",
             Self::Dose => "dose",
             Self::ThreeD => "3d",
+            Self::Sfrt => "sfrt",
         }
     }
 
     pub fn default_layout(self) -> ViewerLayout {
         match self {
-            Self::Overview | Self::Structures => ViewerLayout::Image,
+            Self::Structures | Self::Sfrt => ViewerLayout::ImageStack,
             Self::Dose => ViewerLayout::DoseDvh,
             Self::ThreeD => ViewerLayout::Wireframe,
         }
@@ -45,8 +45,12 @@ impl WorkspaceTab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerLayout {
-    Image,
-    AxialFocus,
+    /// 页面 1：横断面上方，矢状/冠状下方并排。
+    ImageStack,
+    /// 页面 2：左中右三个均分。
+    ImageRow,
+    /// 页面 3：单窗口，横/矢/冠平面跳转。
+    ImageSingle,
     Wireframe,
     Dvh,
     DoseDvh,
@@ -56,8 +60,9 @@ impl ViewerLayout {
     /// 偏好持久化用的稳定键名；改名会破坏旧 settings.conf 的恢复。
     pub fn key(self) -> &'static str {
         match self {
-            Self::Image => "image",
-            Self::AxialFocus => "axial_focus",
+            Self::ImageStack => "image_stack",
+            Self::ImageRow => "image_row",
+            Self::ImageSingle => "image_single",
             Self::Wireframe => "wireframe",
             Self::Dvh => "dvh",
             Self::DoseDvh => "dose_dvh",
@@ -66,8 +71,9 @@ impl ViewerLayout {
 
     pub fn from_key(key: &str) -> Option<Self> {
         match key {
-            "image" => Some(Self::Image),
-            "axial_focus" => Some(Self::AxialFocus),
+            "image_stack" => Some(Self::ImageStack),
+            "image_row" => Some(Self::ImageRow),
+            "image_single" => Some(Self::ImageSingle),
             "wireframe" => Some(Self::Wireframe),
             "dvh" => Some(Self::Dvh),
             "dose_dvh" => Some(Self::DoseDvh),
@@ -181,6 +187,8 @@ pub struct WorkspaceState {
     pub tab: WorkspaceTab,
     pub sidebar_tab: SidebarTab,
     pub layout: ViewerLayout,
+    /// 单窗口布局（ImageSingle）当前显示的平面：0=轴位、1=冠状、2=矢状。
+    pub single_axis: usize,
     pub dose_orientation: DoseOrientation,
     pub dose_image_mode: DoseImageMode,
     pub analysis_mode: AnalysisMode,
@@ -196,9 +204,10 @@ pub struct WorkspaceState {
 impl Default for WorkspaceState {
     fn default() -> Self {
         Self {
-            tab: WorkspaceTab::Overview,
+            tab: WorkspaceTab::Structures,
             sidebar_tab: SidebarTab::DisplaySet,
-            layout: ViewerLayout::Image,
+            layout: ViewerLayout::ImageStack,
+            single_axis: 0,
             dose_orientation: DoseOrientation::Vertical,
             dose_image_mode: DoseImageMode::Axial,
             analysis_mode: AnalysisMode::SideBySide,
@@ -229,6 +238,13 @@ impl WorkspaceState {
         self.analysis_maximized = None;
         self.layout = layout;
         self.layouts[self.tab.index()] = layout;
+    }
+
+    /// 切换单窗口布局的平面（0=轴位、1=冠状、2=矢状）。
+    pub fn set_single_axis(&mut self, axis: usize) {
+        self.single_axis = axis.clamp(0, 2);
+        self.maximized = None;
+        self.compact_panel = None;
     }
 
     pub fn set_dose_orientation(&mut self, orientation: DoseOrientation) {
@@ -269,7 +285,7 @@ impl WorkspaceState {
     }
 
     pub fn has_objects(&self) -> bool {
-        matches!(self.tab, WorkspaceTab::Overview | WorkspaceTab::Dose)
+        matches!(self.tab, WorkspaceTab::Dose)
     }
 
     pub fn visible_viewers(&self, compact: bool) -> ([bool; 3], bool) {
@@ -281,8 +297,10 @@ impl WorkspaceState {
             Some(FocusedViewer::Wireframe) => ([false; 3], true),
             Some(FocusedViewer::Dvh) => ([false; 3], false),
             None => match self.layout {
-                ViewerLayout::Image => ([true; 3], true),
-                ViewerLayout::AxialFocus => ([true, false, false], false),
+                ViewerLayout::ImageStack | ViewerLayout::ImageRow => ([true; 3], false),
+                ViewerLayout::ImageSingle => {
+                    (std::array::from_fn(|i| i == self.single_axis), false)
+                }
                 ViewerLayout::DoseDvh if self.analysis_maximized.is_some() => ([false; 3], false),
                 ViewerLayout::DoseDvh => match self.dose_image_mode {
                     DoseImageMode::Axial => ([true, false, false], false),

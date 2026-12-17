@@ -52,7 +52,7 @@ fn slice_update_keeps_painted_frame_deduplicates_pending_and_accepts_latest(
     inject_demo(handle, &desktop, cx);
     cx.update_window(handle, |_, window, cx| {
         let (rx, original, first_ticket) = desktop.update(cx, |view, cx| {
-            view.workspace.set_layout(Mode::AxialFocus);
+            view.workspace.set_layout(Mode::ImageSingle);
             view.sync_viewer_demand(false);
             view.pool = CpuPool::new(10, 1);
             view.requests = RequestTracker::new(10);
@@ -109,7 +109,7 @@ fn slice_update_upload_failure_falls_back_and_close_rejects_deferred_failure(
     let original = cx
         .update_window(handle, |_, window, cx| {
             let frame = desktop.update(cx, |view, cx| {
-                view.workspace.set_layout(Mode::AxialFocus);
+                view.workspace.set_layout(Mode::ImageSingle);
                 let frame = frame_for(view, view.voxel[2]);
                 accept(view, frame.clone(), cx);
                 frame
@@ -164,7 +164,7 @@ fn slice_update_wash_opacity_and_visibility_do_not_restart_ct_or_accept_stale_wa
     inject_demo(handle, &desktop, cx);
     cx.update_window(handle, |_, window, cx| {
         desktop.update(cx, |view, cx| {
-            view.workspace.set_layout(Mode::AxialFocus);
+            view.workspace.set_layout(Mode::ImageSingle);
             view.sync_viewer_demand(false);
             view.pool = CpuPool::new(10, 1);
             view.requests = RequestTracker::new(10);

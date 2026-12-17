@@ -354,6 +354,18 @@ impl Desktop {
                     rgb(0x9bb8d5).into(),
                     11.,
                 );
+                let coord_text = format!("x:{}  y:{}  z:{}", voxel[0], voxel[1], voxel[2]);
+                draw::text(
+                    window,
+                    cx,
+                    coord_text,
+                    [
+                        f32::from(bounds.origin.x) + 10.,
+                        f32::from(bounds.origin.y) + 22.,
+                    ],
+                    rgb(0x9bb8d5).into(),
+                    11.,
+                );
                 if item.trace.try_mark_once(Stage::Paint) {
                     let trace = item.trace.clone();
                     window.on_next_frame(move |_, _| {

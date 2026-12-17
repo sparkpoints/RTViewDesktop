@@ -536,7 +536,15 @@ mod tests {
         assert_eq!(workspace.inspector_width, PANEL_WIDTH_MAX);
         assert!(!workspace.sidebar_open);
         assert!(!workspace.inspector_open);
-        assert_eq!(workspace.layouts[2], WorkspaceTab::Dose.default_layout());
+        // Dose 页槽位随标签顺序变化；按 key 定位，避免硬编码索引。
+        let dose_ix = WorkspaceTab::ALL
+            .iter()
+            .position(|(tab, _, _)| *tab == WorkspaceTab::Dose)
+            .unwrap();
+        assert_eq!(
+            workspace.layouts[dose_ix],
+            WorkspaceTab::Dose.default_layout()
+        );
         assert_eq!(workspace.dose_orientation, DoseOrientation::Vertical);
         assert_eq!(workspace.dvh_sort, "");
     }

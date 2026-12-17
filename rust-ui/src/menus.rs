@@ -8,8 +8,8 @@ use crate::app::{
     DoseVertical, English, FitAll, FitSelected, Import, Quit, Reset, ResetLayout, RestoreLayout,
     RevealModuleDvh, RevealModuleExport, RevealModuleIsodose, RevealModulePlan,
     RevealModuleSpatial, RevealModuleStructures, RevealModuleWash, RevealModuleWindow,
-    ToggleInspector, ToggleSidebar, View2D, View3D, ViewAxial, ViewDoseDvh, ViewDvh, WorkspaceDose,
-    WorkspaceOverview, WorkspaceStructures, WorkspaceThreeD,
+    ToggleInspector, ToggleSidebar, View2D, View2DRow, View2DSingle, View3D, ViewDoseDvh, ViewDvh,
+    WorkspaceDose, WorkspaceSfrt, WorkspaceStructures, WorkspaceThreeD,
 };
 use crate::lang::Lang;
 use crate::modules::Module;
@@ -48,12 +48,13 @@ impl MenuState {
 pub enum MenuCommand {
     Import,
     ClosePatient,
-    WorkspaceOverview,
     WorkspaceStructures,
     WorkspaceDose,
     WorkspaceThreeD,
+    WorkspaceSfrt,
     View2D,
-    ViewAxial,
+    View2DRow,
+    View2DSingle,
     View3D,
     ViewDvh,
     ViewDoseDvh,
@@ -81,12 +82,13 @@ actions!(rtview_menus, [DisabledMenuItem]);
 pub fn install(desktop: &Entity<Desktop>, main_window: AnyWindowHandle, cx: &mut App) {
     register::<Import>(desktop, main_window, MenuCommand::Import, cx);
     register::<ClosePatient>(desktop, main_window, MenuCommand::ClosePatient, cx);
-    register::<WorkspaceOverview>(desktop, main_window, MenuCommand::WorkspaceOverview, cx);
     register::<WorkspaceStructures>(desktop, main_window, MenuCommand::WorkspaceStructures, cx);
     register::<WorkspaceDose>(desktop, main_window, MenuCommand::WorkspaceDose, cx);
     register::<WorkspaceThreeD>(desktop, main_window, MenuCommand::WorkspaceThreeD, cx);
+    register::<WorkspaceSfrt>(desktop, main_window, MenuCommand::WorkspaceSfrt, cx);
     register::<View2D>(desktop, main_window, MenuCommand::View2D, cx);
-    register::<ViewAxial>(desktop, main_window, MenuCommand::ViewAxial, cx);
+    register::<View2DRow>(desktop, main_window, MenuCommand::View2DRow, cx);
+    register::<View2DSingle>(desktop, main_window, MenuCommand::View2DSingle, cx);
     register::<View3D>(desktop, main_window, MenuCommand::View3D, cx);
     register::<ViewDvh>(desktop, main_window, MenuCommand::ViewDvh, cx);
     register::<ViewDoseDvh>(desktop, main_window, MenuCommand::ViewDoseDvh, cx);
@@ -170,50 +172,52 @@ fn build_menus(state: MenuState) -> Vec<Menu> {
         ]),
         Menu::new(label("视图", "View")).items(vec![
             MenuItem::submenu(Menu::new(label("工作区", "Workspace")).items(vec![
-                MenuItem::action(label("概览", "Overview"), WorkspaceOverview)
-                    .checked(state.tab == WorkspaceTab::Overview),
-                MenuItem::action(label("结构", "Structures"), WorkspaceStructures)
+                MenuItem::action(label("2D", "2D"), WorkspaceStructures)
                     .checked(state.tab == WorkspaceTab::Structures),
-                MenuItem::action(label("剂量与 DVH", "Dose & DVH"), WorkspaceDose)
+                MenuItem::action(label("DVH", "DVH"), WorkspaceDose)
                     .checked(state.tab == WorkspaceTab::Dose),
                 MenuItem::action("3D", WorkspaceThreeD).checked(state.tab == WorkspaceTab::ThreeD),
+                MenuItem::action("SFRT", WorkspaceSfrt).checked(state.tab == WorkspaceTab::Sfrt),
             ])),
+            // 总布局与剂量布局合并：2D 三页面 + 3D/DVH/影像+DVH + 剂量排列/平面。
             MenuItem::submenu(Menu::new(label("布局", "Layout")).items(vec![
-                MenuItem::action(label("二维视图", "2D View"), View2D)
-                    .checked(state.mode == ViewerLayout::Image),
-                MenuItem::action(label("轴位聚焦", "Axial Focus"), ViewAxial)
-                    .checked(state.mode == ViewerLayout::AxialFocus),
+                MenuItem::action(label("页面 1 · 轴位+矢冠", "Page 1 · Axial + Sag/Cor"), View2D)
+                    .checked(state.mode == ViewerLayout::ImageStack),
+                MenuItem::action(label("页面 2 · 三均分", "Page 2 · Three Columns"), View2DRow)
+                    .checked(state.mode == ViewerLayout::ImageRow),
+                MenuItem::action(label("页面 3 · 单窗口", "Page 3 · Single View"), View2DSingle)
+                    .checked(state.mode == ViewerLayout::ImageSingle),
+                MenuItem::separator(),
                 MenuItem::action(label("三维视图", "3D View"), View3D)
                     .checked(state.mode == ViewerLayout::Wireframe),
                 MenuItem::action(label("DVH 视图", "DVH View"), ViewDvh)
                     .checked(state.mode == ViewerLayout::Dvh),
                 MenuItem::action(label("影像 + DVH", "Image + DVH"), ViewDoseDvh)
                     .checked(state.mode == ViewerLayout::DoseDvh),
+                MenuItem::separator(),
+                item(label("上下排列", "Vertical"), DoseVertical, dose).checked(
+                    dose && (state.compact
+                        || state.dose_orientation == DoseOrientation::Vertical),
+                ),
+                item(
+                    label("左右排列", "Horizontal"),
+                    DoseHorizontal,
+                    dose && !state.compact,
+                )
+                .checked(
+                    dose && !state.compact
+                        && state.dose_orientation == DoseOrientation::Horizontal,
+                ),
+                MenuItem::separator(),
+                item(label("轴位聚焦", "Axial Focus"), DoseAxial, dose)
+                    .checked(dose && state.dose_image_mode == DoseImageMode::Axial),
+                item(
+                    label("三视图审阅", "Three-view Review"),
+                    DoseThreeView,
+                    dose,
+                )
+                .checked(dose && state.dose_image_mode == DoseImageMode::ThreeView),
             ])),
-            MenuItem::submenu(Menu::new(label("剂量布局", "Dose Layout")).items(vec![
-                    item(label("上下排列", "Vertical"), DoseVertical, dose).checked(
-                        dose && (state.compact
-                            || state.dose_orientation == DoseOrientation::Vertical),
-                    ),
-                    item(
-                        label("左右排列", "Horizontal"),
-                        DoseHorizontal,
-                        dose && !state.compact,
-                    )
-                    .checked(
-                        dose && !state.compact
-                            && state.dose_orientation == DoseOrientation::Horizontal,
-                    ),
-                    MenuItem::separator(),
-                    item(label("轴位聚焦", "Axial Focus"), DoseAxial, dose)
-                        .checked(dose && state.dose_image_mode == DoseImageMode::Axial),
-                    item(
-                        label("三视图审阅", "Three-view Review"),
-                        DoseThreeView,
-                        dose,
-                    )
-                    .checked(dose && state.dose_image_mode == DoseImageMode::ThreeView),
-                ])),
             MenuItem::submenu(Menu::new(label("模块", "Modules")).items(vec![
                 MenuItem::action("计划信息", RevealModulePlan)
                     .checked(state.module_enabled(Module::Plan)),
@@ -277,8 +281,8 @@ mod tests {
             fit_all: false,
             fit_selected: false,
             cancellable: false,
-            mode: ViewerLayout::Image,
-            tab: WorkspaceTab::Overview,
+            mode: ViewerLayout::ImageStack,
+            tab: WorkspaceTab::Structures,
             dose_orientation: DoseOrientation::Vertical,
             dose_image_mode: DoseImageMode::Axial,
             compact: false,
@@ -316,17 +320,18 @@ mod tests {
     fn unavailable_items_use_disabled_placeholder() {
         let menus = build_menus(state());
         assert_action::<DisabledMenuItem>(&menus[1].items[1], false, true);
-        // 新增"模块"子菜单后，恢复布局/重置视图下移到 8/10（4/7 为分隔符）。
-        for index in [8, 10] {
+        // 合并布局后：恢复布局/重置视图位于 7/9（ResetLayout 在 8 始终可用）。
+        for index in [7, 9] {
             assert_action::<DisabledMenuItem>(&menus[2].items[index], false, true);
         }
-        for index in [0, 1, 3, 4] {
-            assert_action::<DisabledMenuItem>(&submenu(&menus[2].items[2])[index], false, true);
+        // 剂量排列/平面项并入布局子菜单，mode 非 DoseDvh 时禁用。
+        for index in [8, 9, 11, 12] {
+            assert_action::<DisabledMenuItem>(&submenu(&menus[2].items[1])[index], false, true);
         }
         for item in &menus[3].items {
             assert_action::<DisabledMenuItem>(item, false, true);
         }
-        assert_action::<ResetLayout>(&menus[2].items[9], false, false);
+        assert_action::<ResetLayout>(&menus[2].items[8], false, false);
         assert_action::<View2D>(&submenu(&menus[2].items[1])[0], true, false);
     }
 
@@ -347,9 +352,9 @@ mod tests {
         assert_eq!(menus[3].name.as_ref(), "Tools");
         assert_eq!(menus[4].name.as_ref(), "Language");
         assert_action::<ClosePatient>(&menus[1].items[1], false, false);
-        assert_action::<RestoreLayout>(&menus[2].items[8], false, false);
-        assert_action::<ResetLayout>(&menus[2].items[9], false, false);
-        assert_action::<Reset>(&menus[2].items[10], false, false);
+        assert_action::<RestoreLayout>(&menus[2].items[7], false, false);
+        assert_action::<ResetLayout>(&menus[2].items[8], false, false);
+        assert_action::<Reset>(&menus[2].items[9], false, false);
         assert_action::<FitAll>(&menus[3].items[0], false, false);
         assert_action::<FitSelected>(&menus[3].items[1], false, false);
         assert_action::<CancelTasks>(&menus[3].items[2], false, false);
@@ -360,34 +365,33 @@ mod tests {
     #[test]
     fn workspace_layout_and_language_checks_follow_state() {
         for (tab, _, _) in WorkspaceTab::ALL {
-            for (selected, mode) in [
-                ViewerLayout::Image,
-                ViewerLayout::AxialFocus,
-                ViewerLayout::Wireframe,
-                ViewerLayout::Dvh,
-                ViewerLayout::DoseDvh,
-            ]
-            .into_iter()
-            .enumerate()
+            let menus = build_menus(MenuState { tab, ..state() });
+            for (item, (candidate, _, _)) in
+                submenu(&menus[2].items[0]).iter().zip(WorkspaceTab::ALL)
             {
-                let menus = build_menus(MenuState {
-                    tab,
-                    mode,
-                    ..state()
-                });
-                for (item, (candidate, _, _)) in
-                    submenu(&menus[2].items[0]).iter().zip(WorkspaceTab::ALL)
-                {
-                    assert_eq!(item.is_checked(), tab == candidate);
-                    assert!(!item.is_disabled());
-                }
-                for (index, item) in submenu(&menus[2].items[1]).iter().enumerate() {
-                    assert_eq!(item.is_checked(), index == selected);
-                    assert!(!item.is_disabled());
-                }
-                assert_action::<Chinese>(&menus[4].items[0], true, false);
-                assert_action::<English>(&menus[4].items[1], false, false);
+                assert_eq!(item.is_checked(), tab == candidate);
+                assert!(!item.is_disabled());
             }
+            assert_action::<Chinese>(&menus[4].items[0], true, false);
+            assert_action::<English>(&menus[4].items[1], false, false);
+        }
+        // 布局子菜单勾选随 mode 变化（索引 3/7/10 为分隔符）。
+        for mode in [
+            ViewerLayout::ImageStack,
+            ViewerLayout::ImageRow,
+            ViewerLayout::ImageSingle,
+            ViewerLayout::Wireframe,
+            ViewerLayout::Dvh,
+            ViewerLayout::DoseDvh,
+        ] {
+            let menus = build_menus(MenuState { mode, ..state() });
+            let layout = submenu(&menus[2].items[1]);
+            assert_action::<View2D>(&layout[0], mode == ViewerLayout::ImageStack, false);
+            assert_action::<View2DRow>(&layout[1], mode == ViewerLayout::ImageRow, false);
+            assert_action::<View2DSingle>(&layout[2], mode == ViewerLayout::ImageSingle, false);
+            assert_action::<View3D>(&layout[4], mode == ViewerLayout::Wireframe, false);
+            assert_action::<ViewDvh>(&layout[5], mode == ViewerLayout::Dvh, false);
+            assert_action::<ViewDoseDvh>(&layout[6], mode == ViewerLayout::DoseDvh, false);
         }
     }
 
@@ -405,29 +409,29 @@ mod tests {
                         inspector_open: true,
                         ..state()
                     });
-                    let dose = submenu(&menus[2].items[2]);
+                    let layout = submenu(&menus[2].items[1]);
                     assert_action::<DoseVertical>(
-                        &dose[0],
+                        &layout[8],
                         compact || orientation == DoseOrientation::Vertical,
                         false,
                     );
                     if compact {
-                        assert_action::<DisabledMenuItem>(&dose[1], false, true);
+                        assert_action::<DisabledMenuItem>(&layout[9], false, true);
                     } else {
                         assert_action::<DoseHorizontal>(
-                            &dose[1],
+                            &layout[9],
                             orientation == DoseOrientation::Horizontal,
                             false,
                         );
                     }
-                    assert_action::<DoseAxial>(&dose[3], image == DoseImageMode::Axial, false);
+                    assert_action::<DoseAxial>(&layout[11], image == DoseImageMode::Axial, false);
                     assert_action::<DoseThreeView>(
-                        &dose[4],
+                        &layout[12],
                         image == DoseImageMode::ThreeView,
                         false,
                     );
-                    assert_action::<ToggleSidebar>(&menus[2].items[5], false, false);
-                    assert_action::<ToggleInspector>(&menus[2].items[6], true, false);
+                    assert_action::<ToggleSidebar>(&menus[2].items[4], false, false);
+                    assert_action::<ToggleInspector>(&menus[2].items[5], true, false);
                 }
             }
         }
@@ -440,7 +444,7 @@ mod tests {
         modules[0] = true;
         modules[7] = true;
         let menus = build_menus(MenuState { modules, ..state() });
-        let modules_menu = submenu(&menus[2].items[3]);
+        let modules_menu = submenu(&menus[2].items[2]);
         assert_action::<RevealModulePlan>(&modules_menu[0], true, false);
         assert_action::<RevealModuleStructures>(&modules_menu[1], false, false);
         assert_action::<RevealModuleIsodose>(&modules_menu[2], false, false);

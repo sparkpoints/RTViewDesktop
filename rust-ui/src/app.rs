@@ -83,15 +83,16 @@ actions!(
         Quit,
         ClosePatient,
         View2D,
+        View2DRow,
+        View2DSingle,
         View3D,
         ViewDvh,
-        ViewAxial,
         ViewDoseDvh,
         Reset,
-        WorkspaceOverview,
         WorkspaceStructures,
         WorkspaceDose,
         WorkspaceThreeD,
+        WorkspaceSfrt,
         DoseVertical,
         DoseHorizontal,
         DoseAxial,
@@ -1049,28 +1050,30 @@ impl Desktop {
         match command {
             MenuCommand::Import => self.import(cx),
             MenuCommand::ClosePatient if state.closable => self.close_patient(window, cx),
-            MenuCommand::WorkspaceOverview
-            | MenuCommand::WorkspaceStructures
+            MenuCommand::WorkspaceStructures
             | MenuCommand::WorkspaceDose
-            | MenuCommand::WorkspaceThreeD => {
+            | MenuCommand::WorkspaceThreeD
+            | MenuCommand::WorkspaceSfrt => {
                 self.workspace.select(match command {
-                    MenuCommand::WorkspaceOverview => WorkspaceTab::Overview,
                     MenuCommand::WorkspaceStructures => WorkspaceTab::Structures,
                     MenuCommand::WorkspaceDose => WorkspaceTab::Dose,
-                    _ => WorkspaceTab::ThreeD,
+                    MenuCommand::WorkspaceThreeD => WorkspaceTab::ThreeD,
+                    _ => WorkspaceTab::Sfrt,
                 });
                 self.cursor_patient = None;
                 self.tracker = None;
                 self.save_prefs();
             }
             MenuCommand::View2D
-            | MenuCommand::ViewAxial
+            | MenuCommand::View2DRow
+            | MenuCommand::View2DSingle
             | MenuCommand::View3D
             | MenuCommand::ViewDvh
             | MenuCommand::ViewDoseDvh => {
                 self.workspace.set_layout(match command {
-                    MenuCommand::View2D => Mode::Image,
-                    MenuCommand::ViewAxial => Mode::AxialFocus,
+                    MenuCommand::View2D => Mode::ImageStack,
+                    MenuCommand::View2DRow => Mode::ImageRow,
+                    MenuCommand::View2DSingle => Mode::ImageSingle,
                     MenuCommand::View3D => Mode::Wireframe,
                     MenuCommand::ViewDvh => Mode::Dvh,
                     _ => Mode::DoseDvh,
@@ -3733,6 +3736,52 @@ impl Desktop {
             .into_any_element()
     }
 
+    /// 页面 3：单窗口，顶部轴位/冠状/矢状平面跳转按钮。
+    fn image_single(&self, cx: &mut Context<Self>) -> AnyElement {
+        let labels = self.s();
+        let mut bar = div().flex().flex_row().items_center().gap_1().px_2().py_1();
+        for (axis, name) in labels.axes().iter().enumerate() {
+            bar = bar.child(
+                button(
+                    format!("single-axis-{axis}"),
+                    *name,
+                    self.workspace.single_axis == axis,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.set_single_axis(axis);
+                    cx.notify();
+                })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(bar)
+            .child(self.image_view(self.workspace.single_axis, cx))
+            .into_any_element()
+    }
+
+    /// SFRT 工作区占位：本分支未集成 SFRT 引擎，仅显示提示。
+    fn sfrt_panel(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let labels = self.s();
+        div()
+            .id("sfrt-panel")
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .bg(rgb(0x080b10))
+            .child(labels.text("SFRT 工作流尚未在本分支集成"))
+            .into_any_element()
+    }
+
     fn wire_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let labels = self.s();
         let weak = cx.entity().downgrade();
@@ -4126,6 +4175,12 @@ impl Desktop {
         viewer: FocusedViewer,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let maximized = self.workspace.maximized == Some(viewer);
+        let max_id = match viewer {
+            FocusedViewer::Image(axis) => format!("maximize-image-{axis}"),
+            FocusedViewer::Wireframe => "maximize-wireframe".to_string(),
+            FocusedViewer::Dvh => "maximize-dvh".to_string(),
+        };
         let title = div()
             .id(id)
             .h_7()
@@ -4133,9 +4188,22 @@ impl Desktop {
             .px_3()
             .flex()
             .items_center()
+            .gap_2()
             .text_xs()
             .bg(rgb(0x252d39))
             .child(label.into())
+            .child(
+                button(
+                    max_id,
+                    self.s().text(if maximized { "还原" } else { "最大化" }),
+                    maximized,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.toggle_maximized(viewer);
+                    this.tracker = None;
+                    cx.notify();
+                })),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -5431,18 +5499,7 @@ impl Desktop {
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut tabs = div().flex().flex_wrap().gap_1();
-        for (tab, id, label) in SidebarTab::ALL {
-            tabs = tabs.child(
-                button(id, self.s().text(label), self.workspace.sidebar_tab == tab).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.workspace.sidebar_tab = tab;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }),
-                ),
-            );
-        }
+        // 左栏不设「患者」页签头，数据树完全占据。
         let content = match self.workspace.sidebar_tab {
             SidebarTab::DisplaySet => self.display_set(cx),
         };
@@ -5465,7 +5522,6 @@ impl Desktop {
             .gap_3()
             .p_3()
             .bg(rgb(0x202630))
-            .child(tabs)
             .child(
                 button("sidebar-close", self.s().text("收起侧栏"), false).on_click(cx.listener(
                     |this, _, window, cx| {
@@ -6828,6 +6884,7 @@ impl Render for Desktop {
                 input.set_placeholder(search_placeholder, window, cx)
             });
         }
+        let closable = self.data.is_some() || self.loading;
         let file_controls = toolbar_group("toolbar-file")
             .child(
                 button("import", "open", false)
@@ -6835,30 +6892,11 @@ impl Render for Desktop {
                     .on_click(cx.listener(|this, _, _, cx| this.import(cx))),
             )
             .child(
-                button("cancel", "cancel", false)
-                    .tooltip(self.s().text("取消任务"))
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                button("close", "close", false)
+                    .tooltip(self.s().text("关闭患者"))
+                    .disabled(!closable)
+                    .on_click(cx.listener(|this, _, window, cx| this.close_patient(window, cx))),
             );
-        let mut view_controls = toolbar_group("toolbar-views");
-        for (mode, id, label, command) in [
-            (
-                Mode::Image,
-                "view-2d",
-                "2D",
-                crate::menus::MenuCommand::View2D,
-            ),
-            (
-                Mode::Dvh,
-                "view-dvh",
-                "DVH",
-                crate::menus::MenuCommand::ViewDvh,
-            ),
-        ] {
-            view_controls =
-                view_controls.child(button(id, label, self.workspace.layout == mode).on_click(
-                    cx.listener(move |this, _, window, cx| this.menu_command(command, window, cx)),
-                ));
-        }
         let mut tools = toolbar_group("toolbar-tools");
         for (tool, label, id) in [
             (Tool::Select, self.s().text("十字线"), "select"),
@@ -6882,9 +6920,9 @@ impl Render for Desktop {
                 ),
             )
             .child(self.s().text("WC"))
-            .child(Input::new(&self.center_input).small().w(px(70.)))
+            .child(Input::new(&self.center_input).small().w(px(52.)))
             .child(self.s().text("WW"))
-            .child(Input::new(&self.width_input).small().w(px(70.)));
+            .child(Input::new(&self.width_input).small().w(px(52.)));
         for (name, center, width) in [
             ("Head", 40., 80.),
             ("Abdomen", 40., 350.),
@@ -6901,11 +6939,10 @@ impl Render for Desktop {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap_2()
-            .p_2()
+            .gap_1()
+            .p_1()
             .bg(rgb(0x252d39))
             .child(file_controls)
-            .child(view_controls)
             .child(tools)
             .child(window_controls);
         let mut tabs = div()
@@ -6918,10 +6955,10 @@ impl Render for Desktop {
             .bg(rgb(0x18232e));
         for (tab, id, label) in WorkspaceTab::ALL {
             let command = match tab {
-                WorkspaceTab::Overview => crate::menus::MenuCommand::WorkspaceOverview,
                 WorkspaceTab::Structures => crate::menus::MenuCommand::WorkspaceStructures,
                 WorkspaceTab::Dose => crate::menus::MenuCommand::WorkspaceDose,
                 WorkspaceTab::ThreeD => crate::menus::MenuCommand::WorkspaceThreeD,
+                WorkspaceTab::Sfrt => crate::menus::MenuCommand::WorkspaceSfrt,
             };
             tabs = tabs.child(
                 button(id, self.s().text(label), self.workspace.tab == tab).on_click(
@@ -6930,7 +6967,9 @@ impl Render for Desktop {
             );
         }
         let mut body = div().flex().flex_col().flex_1().min_w_0().min_h_0();
-        if let Some(viewer) = self.workspace.maximized {
+        if self.workspace.tab == WorkspaceTab::Sfrt {
+            body = body.child(self.sfrt_panel(cx));
+        } else if let Some(viewer) = self.workspace.maximized {
             body = body.child(match viewer {
                 FocusedViewer::Image(axis) => self.image_view(axis, cx),
                 FocusedViewer::Wireframe => self.wire_view(cx),
@@ -6940,46 +6979,45 @@ impl Render for Desktop {
             body = body.child(self.dvh_panel(cx));
         } else {
             match self.workspace.layout {
-                Mode::Image => {
+                Mode::ImageStack => {
+                    // 页面 1：横断面上方，矢状/冠状下方并排。
                     body = body.child(
-                        v_resizable("quad-rows")
-                            .with_state(&self.quad_rows)
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.image_view(0, cx))
                             .child(
-                                resizable_panel().size_range(px(90.)..px(f32::MAX)).child(
-                                    h_resizable("quad-top")
-                                        .with_state(&self.quad_top)
-                                        .child(
-                                            resizable_panel()
-                                                .size_range(px(100.)..px(f32::MAX))
-                                                .child(self.image_view(0, cx)),
-                                        )
-                                        .child(
-                                            resizable_panel()
-                                                .size_range(px(100.)..px(f32::MAX))
-                                                .child(self.image_view(1, cx)),
-                                        ),
-                                ),
-                            )
-                            .child(
-                                resizable_panel().size_range(px(90.)..px(f32::MAX)).child(
-                                    h_resizable("quad-bottom")
-                                        .with_state(&self.quad_bottom)
-                                        .child(
-                                            resizable_panel()
-                                                .size_range(px(100.)..px(f32::MAX))
-                                                .child(self.image_view(2, cx)),
-                                        )
-                                        .child(
-                                            resizable_panel()
-                                                .size_range(px(100.)..px(f32::MAX))
-                                                .child(self.wire_view(cx)),
-                                        ),
-                                ),
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .child(self.image_view(1, cx))
+                                    .child(self.image_view(2, cx)),
                             ),
                     );
                 }
-                Mode::AxialFocus => {
-                    body = body.child(self.image_view(0, cx));
+                Mode::ImageRow => {
+                    // 页面 2：左中右三个均分。
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.image_view(0, cx))
+                            .child(self.image_view(1, cx))
+                            .child(self.image_view(2, cx)),
+                    );
+                }
+                Mode::ImageSingle => {
+                    // 页面 3：单窗口 + 平面跳转。
+                    body = body.child(self.image_single(cx));
                 }
                 Mode::Wireframe => {
                     body = body.child(self.wire_view(cx));
@@ -7113,20 +7151,20 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, _: &View2D, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::View2D, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &View2DRow, window, cx| {
+                this.menu_command(crate::menus::MenuCommand::View2DRow, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &View2DSingle, window, cx| {
+                this.menu_command(crate::menus::MenuCommand::View2DSingle, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &View3D, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::View3D, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ViewDvh, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::ViewDvh, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ViewAxial, window, cx| {
-                this.menu_command(crate::menus::MenuCommand::ViewAxial, window, cx)
-            }))
             .on_action(cx.listener(|this, _: &ViewDoseDvh, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::ViewDoseDvh, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &WorkspaceOverview, window, cx| {
-                this.menu_command(crate::menus::MenuCommand::WorkspaceOverview, window, cx)
             }))
             .on_action(cx.listener(|this, _: &WorkspaceStructures, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::WorkspaceStructures, window, cx)
@@ -7136,6 +7174,9 @@ impl Render for Desktop {
             }))
             .on_action(cx.listener(|this, _: &WorkspaceThreeD, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::WorkspaceThreeD, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &WorkspaceSfrt, window, cx| {
+                this.menu_command(crate::menus::MenuCommand::WorkspaceSfrt, window, cx)
             }))
             .on_action(cx.listener(|this, _: &DoseVertical, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::DoseVertical, window, cx)
@@ -7225,9 +7266,9 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, _: &English, window, cx| {
                 this.menu_command(crate::menus::MenuCommand::English, window, cx)
             }))
-            .child(toolbar)
             .child(tabs)
             .child(content)
+            .child(toolbar)
             .child(
                 div()
                     .h_7()

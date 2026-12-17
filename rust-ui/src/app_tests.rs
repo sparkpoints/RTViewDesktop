@@ -48,10 +48,10 @@ fn select_workspace(
     run_menu(
         desktop,
         match tab {
-            WorkspaceTab::Overview => MenuCommand::WorkspaceOverview,
             WorkspaceTab::Structures => MenuCommand::WorkspaceStructures,
             WorkspaceTab::Dose => MenuCommand::WorkspaceDose,
             WorkspaceTab::ThreeD => MenuCommand::WorkspaceThreeD,
+            WorkspaceTab::Sfrt => MenuCommand::WorkspaceSfrt,
         },
         window,
         cx,
@@ -477,7 +477,7 @@ fn native_menu_commands_route_to_main_desktop_from_stats_window(cx: &mut TestApp
         assert_eq!(desktop.read(cx).workspace.layout, Mode::DoseDvh);
     });
     cx.update_window(stats, |_, window, cx| {
-        window.dispatch_action(Box::new(super::ViewAxial), cx)
+        window.dispatch_action(Box::new(super::View2DSingle), cx)
     })
     .unwrap();
     cx.run_until_parked();
@@ -486,7 +486,7 @@ fn native_menu_commands_route_to_main_desktop_from_stats_window(cx: &mut TestApp
             desktop.read(cx).workspace.tab,
             crate::workspace::WorkspaceTab::Dose
         );
-        assert_eq!(desktop.read(cx).workspace.layout, Mode::AxialFocus);
+        assert_eq!(desktop.read(cx).workspace.layout, Mode::ImageSingle);
     });
     cx.update_window(stats, |_, window, cx| {
         window.dispatch_action(Box::new(super::ClosePatient), cx)
@@ -1201,7 +1201,7 @@ fn menu_commands_switch_views_and_analysis_roi_visibility(cx: &mut TestAppContex
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("mode2d").is_none());
-        assert_eq!(desktop.read(cx).menu_state().mode, Mode::Image);
+        assert_eq!(desktop.read(cx).menu_state().mode, Mode::ImageStack);
         run_menu(&desktop, crate::menus::MenuCommand::View3D, window, cx);
         assert!(matches!(desktop.read(cx).workspace.layout, Mode::Wireframe));
         run_menu(&desktop, crate::menus::MenuCommand::ViewDvh, window, cx);
@@ -1230,7 +1230,10 @@ fn menu_commands_switch_views_and_analysis_roi_visibility(cx: &mut TestAppContex
         window.click("dose-all", cx);
         assert!(desktop.read(cx).doses.visible.iter().all(|v| !v));
         run_menu(&desktop, crate::menus::MenuCommand::View2D, window, cx);
-        assert!(matches!(desktop.read(cx).workspace.layout, Mode::Image));
+        assert!(matches!(
+            desktop.read(cx).workspace.layout,
+            Mode::ImageStack
+        ));
     })
     .unwrap();
 }
@@ -1250,7 +1253,7 @@ fn language_redraw_preserves_data_inputs_caches_export_and_all_request_lanes(
     inject_demo(handle, &desktop, cx);
     cx.update_window(handle, |_, window, cx| {
         desktop.update(cx, |view, cx| {
-            view.workspace.set_layout(Mode::AxialFocus);
+            view.workspace.set_layout(Mode::ImageSingle);
             cx.notify();
         });
         window.render_frame(cx);
@@ -1342,11 +1345,10 @@ fn language_redraw_preserves_data_inputs_caches_export_and_all_request_lanes(
             }
             run_menu(
                 &desktop,
-                crate::menus::MenuCommand::WorkspaceOverview,
+                crate::menus::MenuCommand::WorkspaceStructures,
                 window,
                 cx,
             );
-            window.click("sidebar-display", cx);
             assert!(window.find("patient-info").visible());
             run_menu(
                 &desktop,
@@ -1361,7 +1363,6 @@ fn language_redraw_preserves_data_inputs_caches_export_and_all_request_lanes(
                 window,
                 cx,
             );
-            window.click("sidebar-display", cx);
             window.scroll(
                 "workspace-toolbar",
                 gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(-3000.), px(0.))),
@@ -1398,7 +1399,7 @@ fn sidebar_tabs_preserve_inputs_data_caches_and_all_request_lanes(cx: &mut TestA
     inject_demo(handle, &desktop, cx);
     cx.update_window(handle, |_, window, cx| {
         desktop.update(cx, |view, cx| {
-            view.workspace.set_layout(Mode::AxialFocus);
+            view.workspace.set_layout(Mode::ImageSingle);
             cx.notify();
         });
         window.render_frame(cx);
@@ -1425,8 +1426,7 @@ fn sidebar_tabs_preserve_inputs_data_caches_and_all_request_lanes(cx: &mut TestA
             });
         window.render_frame(cx);
         assert_eq!(desktop.read(cx).workspace.sidebar_tab, SidebarTab::DisplaySet);
-        for (tab, id, _) in SidebarTab::ALL {
-            window.click(id, cx);
+        for (tab, _, _) in SidebarTab::ALL {
             assert_eq!(desktop.read(cx).workspace.sidebar_tab, tab);
             assert_eq!(window.try_find("sidebar-display-view").is_some(), tab == SidebarTab::DisplaySet);
             assert!(window.try_find("sidebar-dose-view").is_none());
@@ -1460,8 +1460,6 @@ fn sidebar_tabs_preserve_inputs_data_caches_and_all_request_lanes(cx: &mut TestA
         run_menu(&desktop, crate::menus::MenuCommand::WorkspaceStructures, window, cx);
         assert_eq!(desktop.read(cx).workspace.sidebar_tab, SidebarTab::DisplaySet);
         assert!(window.try_find("dose-all").is_none());
-        window.click("sidebar-display", cx);
-        assert_eq!(desktop.read(cx).workspace.sidebar_tab, SidebarTab::DisplaySet);
     }).unwrap();
 }
 
@@ -1527,8 +1525,13 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
             )
         });
         window.render_frame(cx);
-        run_menu(&desktop, crate::menus::MenuCommand::ViewAxial, window, cx);
-        assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::AxialFocus);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::View2DSingle,
+            window,
+            cx,
+        );
+        assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::ImageSingle);
         for (tab, _, _) in WorkspaceTab::ALL {
             select_workspace(&desktop, tab, window, cx);
             assert_eq!(desktop.read(cx).workspace.tab, tab);
@@ -1635,7 +1638,7 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         assert_eq!(desktop.read(cx).dose_split.read(cx).sizes(), &resized);
         run_menu(
             &desktop,
-            crate::menus::MenuCommand::WorkspaceOverview,
+            crate::menus::MenuCommand::WorkspaceStructures,
             window,
             cx,
         );
@@ -1687,7 +1690,7 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         assert!(desktop.read(cx).views[0].bounds[2] > image_bounds[2]);
         run_menu(
             &desktop,
-            crate::menus::MenuCommand::WorkspaceOverview,
+            crate::menus::MenuCommand::WorkspaceStructures,
             window,
             cx,
         );
@@ -1750,25 +1753,14 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         assert!(desktop.read(cx).requests.is_current(5, &ticket));
         run_menu(
             &desktop,
-            crate::menus::MenuCommand::WorkspaceOverview,
+            crate::menus::MenuCommand::WorkspaceStructures,
             window,
             cx,
         );
-        assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::AxialFocus);
+        assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::ImageStack);
         run_menu(&desktop, crate::menus::MenuCommand::ResetLayout, window, cx);
-        assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::Image);
+        assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::ImageStack);
         window.render_frame(cx);
-        let quad_widths = desktop.read(cx).quad_top.read(cx).sizes().clone();
-        let bounds = desktop.read(cx).views[0].bounds;
-        let start = gpui_kit::point(px(bounds[0] + bounds[2]), px(bounds[1] + bounds[3] * 0.5));
-        window.drag(start, gpui_kit::point(start.x + px(40.), start.y), cx);
-        assert!(desktop.read(cx).quad_top.read(cx).sizes()[0] > quad_widths[0]);
-        let quad_heights = desktop.read(cx).quad_rows.read(cx).sizes().clone();
-        let bottom_title = window.find(("image-title", 2_usize)).bounds();
-        let start = gpui_kit::point(bottom_title.center().x, bottom_title.origin.y - px(1.));
-        window.drag(start, gpui_kit::point(start.x, start.y + px(30.)), cx);
-        assert!(desktop.read(cx).quad_rows.read(cx).sizes()[0] > quad_heights[0]);
-        run_menu(&desktop, crate::menus::MenuCommand::ResetLayout, window, cx);
         window.double_click(("image-title", 1_usize), cx);
         assert_eq!(
             desktop.read(cx).workspace.maximized,
@@ -1778,6 +1770,13 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         window.double_click(("image-title", 1_usize), cx);
         assert!(desktop.read(cx).workspace.maximized.is_none());
         let selected = desktop.read(cx).selected_roi.clone();
+        // wireframe 只在 3D 标签页渲染：先切 3D 验证线框最大化，再回 2D 验证影像最大化。
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceThreeD,
+            window,
+            cx,
+        );
         window.double_click("wire-title", cx);
         assert_eq!(
             desktop.read(cx).workspace.maximized,
@@ -1786,10 +1785,16 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
         assert_eq!(desktop.read(cx).selected_roi, selected);
         window.double_click("wire-title", cx);
         assert!(desktop.read(cx).workspace.maximized.is_none());
-        window.double_click(("image-title", 2_usize), cx);
         run_menu(
             &desktop,
             crate::menus::MenuCommand::WorkspaceStructures,
+            window,
+            cx,
+        );
+        window.double_click(("image-title", 2_usize), cx);
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::WorkspaceDose,
             window,
             cx,
         );
@@ -2048,13 +2053,12 @@ fn workspace_context_and_responsive_layout_matrix(cx: &mut TestAppContext) {
                 assert!(window.try_find("rt-select-RTPLAN").is_some());
                 assert!(window.try_find("sidebar-dose-view").is_none());
                 assert!(window.try_find("dose-all").is_none());
-                window.click("sidebar-display", cx);
                 assert!(window.find("sidebar-display-view").visible());
                 assert!(window.try_find("patient-info").is_some());
                 assert!(window.try_find("roi-0-0").is_some());
                 run_menu(
                     &desktop,
-                    crate::menus::MenuCommand::WorkspaceOverview,
+                    crate::menus::MenuCommand::WorkspaceStructures,
                     window,
                     cx,
                 );
@@ -2125,8 +2129,7 @@ fn workspace_empty_and_no_dose_layouts_remain_navigable(cx: &mut TestAppContext)
             select_workspace(&desktop, tab, window, cx);
             assert_eq!(desktop.read(cx).workspace.tab, tab);
             assert!(desktop.read(cx).data.is_none());
-            for (sidebar_tab, id, _) in crate::workspace::SidebarTab::ALL {
-                window.click(id, cx);
+            for (sidebar_tab, _, _) in crate::workspace::SidebarTab::ALL {
                 assert_eq!(desktop.read(cx).workspace.sidebar_tab, sidebar_tab);
                 assert!(desktop.read(cx).data.is_none());
             }
@@ -2161,7 +2164,7 @@ fn workspace_empty_and_no_dose_layouts_remain_navigable(cx: &mut TestAppContext)
         assert!(window.find("statistics").visible());
         run_menu(
             &desktop,
-            crate::menus::MenuCommand::WorkspaceOverview,
+            crate::menus::MenuCommand::WorkspaceStructures,
             window,
             cx,
         );
