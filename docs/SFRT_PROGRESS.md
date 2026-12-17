@@ -12,7 +12,7 @@
 - 管线：球→每层轮廓栅格化（§8，SCP/AC/HCP 输出必需）、rings & body 后处理（§8.3）
 - 落地：结果 ROI 挂会话树 + 2D/3D 自动渲染 + **RTSTRUCT DICOM 写回导出**（§10.2）+ 往返测试
 - GUI：GPUI 侧栏新面板（算法下拉、参数、Create、导出）
-- **CVT3D / NACVT / SFRTO(Auto) 推迟到第二批**；API 与几何基座预留（SDF 暂不实现）。
+- **第二批（已完成）**：`CVT3D`（§4.5）、`NACVT`（§6，含 SDF 几何基座）、`SFRTO(Auto)`（§4.6）；算法下拉全部启用。
 
 ## 关键设计决策
 
@@ -23,7 +23,7 @@
   - ⚠️ 修正：原计划假设 `spade = "2.15"` 为 shapely 等价（buffer/union/contains/area），实测 `spade` 是 **Delaunay 三角剖分库**，无多边形布尔/距离 API。因此移除 spade，全部几何改 mask 基（0.5/1.0mm 网格）。
 - 依赖 `rayon = "1.10"`（已在 Cargo.lock）：per-slice 栅格化并行。
 - 依赖 `dicom = "0.9.1"`（与 rtview-core 同版本，供 RTSTRUCT 写回）。
-- 本批**不引入** `rand`（确定性子集无随机源）；不引 `ndarray`。
+- 第一批**不引入** `rand`（确定性子集无随机源）；不引 `ndarray`。第二批引入 `rand = "0.8"`（CVT3D/NACVT/SFRTO 随机源，固定 seed 保证确定性）。
 
 ### 2. 模块布局（`sfrt-core/src/`）
 ```
@@ -38,7 +38,7 @@ contour/rings.rs      # rings & body(§8.3)
 output/rtstruct.rs    # RTSTRUCT DICOM 写回(§10.2)
 tests/rtstruct_roundtrip.rs
 ```
-`nacvt/`、`optimize/`、`geometry/sdf.rs` 本批不建（第二批再补）。
+第二批新增：`geometry/sdf.rs`（SDF 网格）、`lattice/cvt.rs`（CVT3D）、`nacvt/`（NACVT）、`sfrto/`（SFRTO 优化器）。
 
 ### 3. 输入适配
 - `RoiLayers::from_contours(&[Vec<[f64;3]>])`：按轮廓点 z 分组（`round(z*100) as i32`），同层多轮廓 mask OR 合并。
@@ -90,6 +90,12 @@ tests/rtstruct_roundtrip.rs
 | SFRT 面板精修 | `rust-ui/src/app.rs` | 算法下拉 8 项（CVT3D/NACVT/SFRTO 置灰）、紧凑换行参数网格、数据未就绪禁用而非坍缩、`sfrt_param_cell`/`sfrt_algorithm_label`/`sfrt_interactive` |
 | 文案 | `rust-ui/src/lang.rs` | `sfrt_done`/`sfrt_failed` 格式化串（cn/en） |
 | 依赖接入 | `rust-ui/Cargo.toml`、`Cargo.lock` | `sfrt-core = { path = "../sfrt-core" }` |
+| 第二批：SDF 几何基座 | `src/geometry/sdf.rs`、`src/geometry/layers.rs` | 两遍 26 邻域 chamfer EDT + 三线性采样；`dilate`/`close` 形态学运算 |
+| 第二批：CVT3D | `src/lattice/cvt.rs` | 质心 Voronoi：种子采样 + 密度云 + K-Means + 贪心去重（不侵蚀，§4.5） |
+| 第二批：NACVT | `src/nacvt/mod.rs` | §6 物理自适应：体积分档 → R_opt 推导 → 主循环 → L1 四闸门 → L2 fringe → CQS |
+| 第二批：SFRTO | `src/sfrto/mod.rs` | §4.6 R/D 网格 + 蒙特卡洛位姿搜索（N 按 D 缓存）→ HCP 最优位姿生成 |
+| 第二批：run()/UI 接线 | `src/lib.rs`、`rust-ui/src/app.rs` | 3 个新枚举变体 + 下拉 3/4/5 启用 + 共用开关组 `sfrt_sphere_controls` + NACVT 目标体积比（留空自适应） |
+| 第二批：测试 | `sfrt-core` 单测 25 项、`rust-ui/src/app_tests.rs` | CVT3D 全链路桌面测试 `sfrt_cvt3d_lands_generated_roi_through_task_pipeline` |
 
 ### ⏳ 进行中
 （无——sfrt-core 编译与单测已收敛，UI 接线与面板精修完成。）
@@ -97,8 +103,8 @@ tests/rtstruct_roundtrip.rs
 ### 🕓 待做
 | 项 | 说明 |
 |---|---|
-| 手动验证 | `--demo` 与 `testDatas/` 患者过 SCP/SCART/Tomo，查 2D/3D/导出回读（需活动显示环境） |
-| 第二批算法 | CVT3D / NACVT / SFRTO(Auto) 实现（当前算法下拉置灰占位） |
+| 手动验证 | `--demo` 与 `testDatas/` 患者过 SCP/SCART/Tomo/CVT3D/NACVT/SFRTO，查 2D/3D/导出回读（需活动显示环境） |
+| Python 逐值比对 | 拿到 Python 输出后补 golden-test（§9.3 容差：buffer 采样 1-2mm 级球数差） |
 | 合并主干 | feat/sfrt → main（待手动验证后） |
 
 ## 验证命令

@@ -7,3 +7,4 @@ edition = "2021"
 rtview-core = { path = "../rust-core" }
 dicom = "0.9.1"
 rayon = "1.10"
+rand = "0.8"

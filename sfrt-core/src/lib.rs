@@ -1,22 +1,27 @@
 //! SFRT（立体分次放疗）轮廓生成核心：纯计算，无 GUI 依赖。
 //!
 //! 第一批（确定性子集）：Lattice（SCP/AC/HCP）、SCART（STV）、Tomo-Disk、
-//! 球→每层轮廓栅格化、rings & body、RTSTRUCT 写回。CVT3D/NACVT/SFRTO(Auto) 留待第二批。
+//! 球→每层轮廓栅格化、rings & body、RTSTRUCT 写回。
+//! 第二批：CVT3D（质心 Voronoi）、NACVT（物理化自适应）、SFRTO(Auto)（R/D/位姿自动搜索）。
 //!
 //! 全部算法直接工作在患者坐标系（LPS），内部单位一律 mm。
 pub mod contour;
 pub mod geometry;
 pub mod lattice;
+pub mod nacvt;
 pub mod output;
 pub mod scart;
+pub mod sfrto;
 pub mod tomo;
 
-pub use contour::{RingsConfig, rings_and_body, rasterize_spheres};
+pub use contour::{rasterize_spheres, rings_and_body, RingsConfig};
 pub use geometry::layers::RoiLayers;
-pub use lattice::{LatticePattern, generate_points};
+pub use lattice::{generate_points, LatticePattern};
+pub use nacvt::{generate as nacvt_generate, NacvtParams, NacvtResult};
 pub use output::rtstruct::write_rtstruct;
-pub use scart::{ScartMode, generate as scart_generate};
-pub use tomo::{TomoDiskParams, generate_slabs};
+pub use scart::{generate as scart_generate, ScartMode};
+pub use sfrto::{optimize as sfrto_optimize, SfrtoResult};
+pub use tomo::{generate_slabs, TomoDiskParams};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,7 +34,7 @@ pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<(), rtview_core::CoreE
     }
 }
 
-/// 算法族与参数（第一批仅确定性子集）。
+/// 算法族与参数。
 #[derive(Clone, Debug)]
 pub enum SfRtAlgorithm {
     Lattice {
@@ -50,6 +55,22 @@ pub enum SfRtAlgorithm {
         thickness: f64,
         margin: f64,
         target_ratio: Option<f64>,
+    },
+    /// CVT3D（§4.5）：质心 Voronoi 均匀分布；球半径由 GUI R 设定，D 决定密度。
+    Cvt3D {
+        radius: f64,
+        spacing: f64,
+        clip: bool,
+    },
+    /// NACVT（§6）：体积比约束的自适应球集合；R/D 由内部物理推导，GUI 仅提供可选目标比。
+    Nacvt {
+        target_ratio: Option<f64>,
+        iterations: usize,
+        clip: bool,
+    },
+    /// SFRTO(Auto)（§4.6）：自动搜索 R/D/offset/rotation，以 HCP + 最优位姿生成。
+    Sfrto {
+        clip: bool,
     },
 }
 
@@ -130,9 +151,9 @@ impl SfRtResult {
         let mut out = Vec::new();
         let mut number = next_number;
         let push = |out: &mut Vec<rtview_core::DicomRoi>,
-                        number: &mut i32,
-                        name: String,
-                        contours: &[Contour]| {
+                    number: &mut i32,
+                    name: String,
+                    contours: &[Contour]| {
             let roi_contours = contours
                 .iter()
                 .filter(|c| !c.points.is_empty())
@@ -164,7 +185,12 @@ impl SfRtResult {
             push(&mut out, &mut number, name, &self.main);
         }
         if !self.body.is_empty() {
-            push(&mut out, &mut number, format!("{base_name}_body"), &self.body);
+            push(
+                &mut out,
+                &mut number,
+                format!("{base_name}_body"),
+                &self.body,
+            );
         }
         for ring in &self.rings {
             push(
@@ -202,10 +228,16 @@ pub fn run(req: &SfRtRequest, cancel: &AtomicBool) -> Result<SfRtResult, rtview_
             )?;
             let mut res = SfRtResult::default();
             res.spheres = spheres.clone();
-            res.main = contour::rasterize_spheres(&spheres, &layers, *clip, &req.ct_z, 0.5, cancel)?;
+            res.main =
+                contour::rasterize_spheres(&spheres, &layers, *clip, &req.ct_z, 0.5, cancel)?;
             if req.body || req.rings.is_some() {
-                let (body, rings) =
-                    contour::rings_and_body(&spheres, &layers, req.rings.as_ref(), req.body, cancel)?;
+                let (body, rings) = contour::rings_and_body(
+                    &spheres,
+                    &layers,
+                    req.rings.as_ref(),
+                    req.body,
+                    cancel,
+                )?;
                 res.body = body;
                 res.rings = rings;
             }
@@ -238,6 +270,90 @@ pub fn run(req: &SfRtRequest, cancel: &AtomicBool) -> Result<SfRtResult, rtview_
             res.main = main;
             res
         }
+        SfRtAlgorithm::Cvt3D {
+            radius,
+            spacing,
+            clip,
+        } => {
+            // CVT3D 不侵蚀（§4.5 无侵蚀定义；越界由 clip 处理）；球半径由 GUI R 设定。
+            let mut spheres = lattice::generate_cvt(&layers, *spacing, 42, cancel)?;
+            for s in &mut spheres {
+                s.r = *radius;
+            }
+            let mut res = SfRtResult::default();
+            res.spheres = spheres;
+            res.main =
+                contour::rasterize_spheres(&res.spheres, &layers, *clip, &req.ct_z, 0.5, cancel)?;
+            if req.body || req.rings.is_some() {
+                let (body, rings) = contour::rings_and_body(
+                    &res.spheres,
+                    &layers,
+                    req.rings.as_ref(),
+                    req.body,
+                    cancel,
+                )?;
+                res.body = body;
+                res.rings = rings;
+            }
+            fill_stats(&mut res, &layers, *radius, *spacing);
+            res
+        }
+        SfRtAlgorithm::Nacvt {
+            target_ratio,
+            iterations,
+            clip,
+        } => {
+            // NACVT 直接工作在原始 layers（内部按体积分档做形态学处理）；球半径自适应。
+            let params = nacvt::NacvtParams {
+                target_ratio: *target_ratio,
+                iterations: *iterations,
+                ..Default::default()
+            };
+            let out = nacvt::generate(&layers, &params, cancel)?;
+            let mut res = SfRtResult::default();
+            res.spheres = out.spheres.clone();
+            res.main =
+                contour::rasterize_spheres(&res.spheres, &layers, *clip, &req.ct_z, 0.5, cancel)?;
+            if req.body || req.rings.is_some() {
+                let (body, rings) = contour::rings_and_body(
+                    &res.spheres,
+                    &layers,
+                    req.rings.as_ref(),
+                    req.body,
+                    cancel,
+                )?;
+                res.body = body;
+                res.rings = rings;
+            }
+            res.stats.sphere_count = out.spheres.len();
+            res.stats.mean_r = out.mean_r;
+            res.stats.volume_ratio = out.volume_ratio;
+            if out.spheres.len() > 1 {
+                res.stats.min_d = min_pair_dist(&out.spheres);
+                res.stats.mean_d = mean_pair_dist(&out.spheres);
+            }
+            res
+        }
+        SfRtAlgorithm::Sfrto { clip } => {
+            let out = sfrto::optimize(&layers, 42, cancel)?;
+            let mut res = SfRtResult::default();
+            res.spheres = out.spheres.clone();
+            res.main =
+                contour::rasterize_spheres(&res.spheres, &layers, *clip, &req.ct_z, 0.5, cancel)?;
+            if req.body || req.rings.is_some() {
+                let (body, rings) = contour::rings_and_body(
+                    &res.spheres,
+                    &layers,
+                    req.rings.as_ref(),
+                    req.body,
+                    cancel,
+                )?;
+                res.body = body;
+                res.rings = rings;
+            }
+            fill_stats(&mut res, &layers, out.radius, out.spacing);
+            res
+        }
     };
     result.stats.elapsed_ms = start.elapsed().as_millis();
     Ok(result)
@@ -263,7 +379,11 @@ fn fill_stats(res: &mut SfRtResult, layers: &RoiLayers, r: f64, d: f64) {
         res.stats.min_d = min_pair_dist(&res.spheres);
         res.stats.mean_d = mean_pair_dist(&res.spheres);
     }
-    let sphere_vol: f64 = res.spheres.iter().map(|s| (4.0 / 3.0) * std::f64::consts::PI * s.r.powi(3)).sum();
+    let sphere_vol: f64 = res
+        .spheres
+        .iter()
+        .map(|s| (4.0 / 3.0) * std::f64::consts::PI * s.r.powi(3))
+        .sum();
     let vol = layers.volume();
     res.stats.volume_ratio = if vol > 0.0 { sphere_vol / vol } else { 0.0 };
 }

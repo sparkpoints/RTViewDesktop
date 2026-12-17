@@ -6655,6 +6655,7 @@ name = "sfrt-core"
 version = "0.1.0"
 dependencies = [
  "dicom",
+ "rand 0.8.8",
  "rayon",
  "rtview-core",
 ]

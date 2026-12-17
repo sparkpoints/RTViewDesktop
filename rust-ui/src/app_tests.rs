@@ -4504,6 +4504,56 @@ fn sfrt_create_lands_generated_rois_through_task_pipeline(cx: &mut TestAppContex
     });
 }
 
+/// CVT3D 全链路：不侵蚀，demo ROI 质心生成单球（R/D 取输入槽默认 5/7.5），clip 栅格化落地非空轮廓。
+#[gpui_kit::test]
+fn sfrt_cvt3d_lands_generated_roi_through_task_pipeline(cx: &mut TestAppContext) {
+    use crate::tasks::CpuPool;
+    use sfrt_core::SfRtAlgorithm;
+    let (handle, desktop) = setup(cx);
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            view.pool = CpuPool::new(11, 1);
+            let (tx, rx) = async_channel::bounded(8);
+            view.tx = tx;
+            view.sfrt_algorithm = SfRtAlgorithm::Cvt3D {
+                radius: 7.5,
+                spacing: 30.0,
+                clip: true,
+            };
+            let before = view.rois.len();
+            view.create_sfrt(cx);
+            assert!(view.sfrt_generating);
+            let event = rx.recv_blocking().unwrap();
+            view.receive(event, cx);
+            assert!(!view.sfrt_generating);
+            assert_eq!(view.rois.len(), before + 1);
+            let last = view.rois.last().unwrap();
+            assert!(last.visible[0] && last.visible[1] && !last.dvh_selected);
+            assert!(
+                view.data
+                    .as_ref()
+                    .unwrap()
+                    .content_revision
+                    .contains("runtime:sfrt")
+            );
+            view.pool.shutdown().recv_blocking().unwrap();
+        });
+        desktop.update(cx, |view, cx| {
+            view.reveal_module(crate::modules::Module::Sfrt, cx);
+            view.module_prefs.open.clear();
+            view.module_prefs.open.insert(crate::modules::Module::Sfrt);
+            // CVT3D 无 rings/body 仅产生 1 个主轮廓 ROI。
+            assert_eq!(view.sfrt_roi_ids.len(), 1);
+        });
+        window.render_frame(cx);
+        // CVT3D 控制臂：R/D 参数单元与 clip/body/rings 开关可见。
+        assert!(window.find("sfrt-clip").visible());
+        assert!(window.find("sfrt-body").visible());
+        assert!(window.find("sfrt-rings").visible());
+    });
+}
+
 #[gpui_kit::test]
 fn sfrt_module_keeps_algorithm_dropdown_after_target_roi_switch(cx: &mut TestAppContext) {
     let (handle, desktop) = setup(cx);

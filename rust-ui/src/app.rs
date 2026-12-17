@@ -3940,18 +3940,16 @@ impl Desktop {
                             .min_w_0()
                             .truncate()
                             .disabled(!interactive)
-                            .tooltip(
-                                labels.text("选择生成算法；CVT3D / NACVT / SFRTO 为第二批规划"),
-                            )
+                            .tooltip(labels.text("选择生成算法"))
                             .dropdown_menu(move |menu, _, _| {
                                 let mut menu = menu;
                                 for (index, label, enabled) in [
                                     (0, "SCP", true),
                                     (1, "AC", true),
                                     (2, "HCP", true),
-                                    (3, "CVT3D", false),
-                                    (4, "NACVT", false),
-                                    (5, "SFRTO", false),
+                                    (3, "CVT3D", true),
+                                    (4, "NACVT", true),
+                                    (5, "SFRTO", true),
                                     (6, "SCART", true),
                                     (7, "SFRTtomo", true),
                                 ] {
@@ -3967,6 +3965,17 @@ impl Desktop {
                                                         0 => sfrt_lattice(LatticePattern::Scp),
                                                         1 => sfrt_lattice(LatticePattern::Ac),
                                                         2 => sfrt_lattice(LatticePattern::Hcp),
+                                                        3 => SfRtAlgorithm::Cvt3D {
+                                                            radius: 7.5,
+                                                            spacing: 30.0,
+                                                            clip: true,
+                                                        },
+                                                        4 => SfRtAlgorithm::Nacvt {
+                                                            target_ratio: None,
+                                                            iterations: 50,
+                                                            clip: true,
+                                                        },
+                                                        5 => SfRtAlgorithm::Sfrto { clip: true },
                                                         6 => SfRtAlgorithm::Scart {
                                                             mode: ScartMode::Margin { mm: 3.0 },
                                                             shell: false,
@@ -3991,52 +4000,26 @@ impl Desktop {
         // 参数与开关网格（按算法显示对应项，紧凑换行排布）。
         let mut controls = div().flex().flex_wrap().items_center().gap_x_4().gap_y_2();
         match &self.sfrt_algorithm {
-            SfRtAlgorithm::Lattice { clip, .. } => {
+            SfRtAlgorithm::Lattice { .. } => {
                 controls = controls
                     .child(self.sfrt_param_cell(0, "球半径 R", "mm"))
                     .child(self.sfrt_param_cell(1, "间距 D", "mm"))
-                    .child(
-                        button(
-                            "sfrt-clip",
-                            format!("裁剪至 ROI · {}", if *clip { "开" } else { "关" }),
-                            *clip,
-                        )
-                        .disabled(!interactive)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let SfRtAlgorithm::Lattice { clip, .. } = &mut this.sfrt_algorithm {
-                                *clip = !*clip;
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        button(
-                            "sfrt-body",
-                            format!("body 环 · {}", if self.sfrt_body { "开" } else { "关" }),
-                            self.sfrt_body,
-                        )
-                        .disabled(!interactive)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sfrt_body = !this.sfrt_body;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        button(
-                            "sfrt-rings",
-                            format!("等值环 · {}", if self.sfrt_rings { "开" } else { "关" }),
-                            self.sfrt_rings,
-                        )
-                        .disabled(!interactive)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sfrt_rings = !this.sfrt_rings;
-                            cx.notify();
-                        })),
-                    );
-                // 环距离（逗号分隔正数，mm）：仅等值环开启时显示。
-                if self.sfrt_rings {
-                    controls = controls.child(self.sfrt_param_cell(8, "环距离", "mm · 逗号分隔"));
-                }
+                    .child(self.sfrt_sphere_controls(cx));
+            }
+            SfRtAlgorithm::Cvt3D { .. } => {
+                controls = controls
+                    .child(self.sfrt_param_cell(0, "球半径 R", "mm"))
+                    .child(self.sfrt_param_cell(1, "间距 D", "mm"))
+                    .child(self.sfrt_sphere_controls(cx));
+            }
+            // NACVT 的 R/D 由内部物理自适应（§6.1），GUI 仅提供可选目标体积比。
+            SfRtAlgorithm::Nacvt { .. } => {
+                controls = controls
+                    .child(self.sfrt_param_cell(7, "目标体积比", "0–1 · 留空自适应"))
+                    .child(self.sfrt_sphere_controls(cx));
+            }
+            SfRtAlgorithm::Sfrto { .. } => {
+                controls = controls.child(self.sfrt_sphere_controls(cx));
             }
             SfRtAlgorithm::Scart { mode, shell } => {
                 let shell = *shell;
@@ -4156,7 +4139,7 @@ impl Desktop {
                         .text_xs()
                         .text_color(rgb(0x6b7a8a))
                         .child(labels.text(
-                            "生成结果仅追加到当前 ROI 工作副本（内存，不落盘）；「导出结构集」写回 RTSTRUCT。CVT3D / NACVT / SFRTO 为第二批规划算法。",
+                            "生成结果仅追加到当前 ROI 工作副本（内存，不落盘）；「导出结构集」写回 RTSTRUCT。",
                         )),
                 ),
             );
@@ -4228,6 +4211,9 @@ impl Desktop {
             },
             SfRtAlgorithm::Scart { .. } => "SCART",
             SfRtAlgorithm::TomoDisk { .. } => "SFRTtomo",
+            SfRtAlgorithm::Cvt3D { .. } => "CVT3D",
+            SfRtAlgorithm::Nacvt { .. } => "NACVT",
+            SfRtAlgorithm::Sfrto { .. } => "SFRTO",
         }
     }
 
@@ -4252,6 +4238,71 @@ impl Desktop {
                     .disabled(disabled),
             )
             .child(div().text_xs().text_color(rgb(0x6b7a8a)).child(unit))
+    }
+
+    /// 球类算法（Lattice/CVT3D/NACVT/SFRTO）共用开关组：裁剪至 ROI / body 环 / 等值环 + 环距离输入。
+    fn sfrt_sphere_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let interactive = self.sfrt_interactive();
+        let clip = match &self.sfrt_algorithm {
+            SfRtAlgorithm::Lattice { clip, .. }
+            | SfRtAlgorithm::Cvt3D { clip, .. }
+            | SfRtAlgorithm::Nacvt { clip, .. }
+            | SfRtAlgorithm::Sfrto { clip } => *clip,
+            _ => false,
+        };
+        let mut controls = div()
+            .child(
+                button(
+                    "sfrt-clip",
+                    format!("裁剪至 ROI · {}", if clip { "开" } else { "关" }),
+                    clip,
+                )
+                .disabled(!interactive)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sfrt_toggle_clip();
+                    cx.notify();
+                })),
+            )
+            .child(
+                button(
+                    "sfrt-body",
+                    format!("body 环 · {}", if self.sfrt_body { "开" } else { "关" }),
+                    self.sfrt_body,
+                )
+                .disabled(!interactive)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sfrt_body = !this.sfrt_body;
+                    cx.notify();
+                })),
+            )
+            .child(
+                button(
+                    "sfrt-rings",
+                    format!("等值环 · {}", if self.sfrt_rings { "开" } else { "关" }),
+                    self.sfrt_rings,
+                )
+                .disabled(!interactive)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sfrt_rings = !this.sfrt_rings;
+                    cx.notify();
+                })),
+            );
+        // 环距离（逗号分隔正数，mm）：仅等值环开启时显示。
+        if self.sfrt_rings {
+            controls = controls.child(self.sfrt_param_cell(8, "环距离", "mm · 逗号分隔"));
+        }
+        controls.into_any_element()
+    }
+
+    /// 切换当前球类算法的 clip 开关（Lattice/CVT3D/NACVT/SFRTO 共用）。
+    fn sfrt_toggle_clip(&mut self) {
+        match &mut self.sfrt_algorithm {
+            SfRtAlgorithm::Lattice { clip, .. }
+            | SfRtAlgorithm::Cvt3D { clip, .. }
+            | SfRtAlgorithm::Nacvt { clip, .. }
+            | SfRtAlgorithm::Sfrto { clip } => *clip = !*clip,
+            _ => {}
+        }
     }
 
     /// SFRT 目标 ROI：显式选择优先，其次树当前选择，最后首个 ROI。
@@ -4347,6 +4398,37 @@ impl Desktop {
                     target_ratio,
                 })
             }
+            SfRtAlgorithm::Cvt3D { clip, .. } => {
+                let radius = self.sfrt_param(cx, 0, "球半径 R", true)?;
+                let spacing = self.sfrt_param(cx, 1, "间距 D", true)?;
+                Some(SfRtAlgorithm::Cvt3D {
+                    radius,
+                    spacing,
+                    clip,
+                })
+            }
+            SfRtAlgorithm::Nacvt {
+                iterations, clip, ..
+            } => {
+                let ratio_text = self.sfrt_inputs[7].read(cx).value().to_string();
+                let target_ratio = if ratio_text.trim().is_empty() {
+                    None
+                } else {
+                    match ratio_text.parse::<f64>() {
+                        Ok(value) if value.is_finite() && value > 0. => Some(value),
+                        _ => {
+                            self.status = "体积比必须是有限正数或留空".into();
+                            return None;
+                        }
+                    }
+                };
+                Some(SfRtAlgorithm::Nacvt {
+                    target_ratio,
+                    iterations,
+                    clip,
+                })
+            }
+            SfRtAlgorithm::Sfrto { clip } => Some(SfRtAlgorithm::Sfrto { clip }),
         }
     }
 

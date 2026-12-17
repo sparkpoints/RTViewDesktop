@@ -223,27 +223,51 @@ impl RoiLayers {
     /// 侵蚀：每层距离场（到最近背景）≥ margin 的单元保留。
     pub fn erode(&self, margin: f64) -> Self {
         let mut by_z = BTreeMap::new();
-        // 紧致 XY bounds 须按侵蚀后的单元重算（与 from_contours 同口径：单元中心）。
+        for (&k, mask) in &self.layers {
+            let e = erode_mask(mask, self.w, self.h, margin);
+            if e.iter().any(|&b| b) {
+                by_z.insert(k, e);
+            }
+        }
+        self.rebuild(by_z)
+    }
+
+    /// 膨胀：距前景 ≤ margin 的单元保留（NACVT 闭运算用，§6.1）。
+    pub fn dilate(&self, margin: f64) -> Self {
+        let mut by_z = BTreeMap::new();
+        for (&k, mask) in &self.layers {
+            let dist = distance_to_foreground(mask, self.w, self.h);
+            let d: Vec<bool> = dist.iter().map(|&d| d <= margin).collect();
+            if d.iter().any(|&b| b) {
+                by_z.insert(k, d);
+            }
+        }
+        self.rebuild(by_z)
+    }
+
+    /// 形态学闭运算：膨胀(margin) 后侵蚀(margin)——填充小凹陷/间隙（§6.1 Medium 类）。
+    pub fn close(&self, margin: f64) -> Self {
+        self.dilate(margin).erode(margin)
+    }
+
+    /// 由新层 mask 重建（紧致 XY bounds 按单元重算，与 from_contours 同口径：单元中心）。
+    fn rebuild(&self, by_z: BTreeMap<i32, Vec<bool>>) -> Self {
         let mut mnx = f64::INFINITY;
         let mut mxx = f64::NEG_INFINITY;
         let mut mny = f64::INFINITY;
         let mut mxy = f64::NEG_INFINITY;
-        for (&k, mask) in &self.layers {
-            let e = erode_mask(mask, self.w, self.h, margin);
-            if e.iter().any(|&b| b) {
-                for i in 0..e.len() {
-                    if e[i] {
-                        let r = i / self.w;
-                        let c = i % self.w;
-                        let x = self.ox + (c as f64 + 0.5) * RES;
-                        let y = self.oy + (r as f64 + 0.5) * RES;
-                        mnx = mnx.min(x);
-                        mxx = mxx.max(x);
-                        mny = mny.min(y);
-                        mxy = mxy.max(y);
-                    }
+        for mask in by_z.values() {
+            for i in 0..mask.len() {
+                if mask[i] {
+                    let r = i / self.w;
+                    let c = i % self.w;
+                    let x = self.ox + (c as f64 + 0.5) * RES;
+                    let y = self.oy + (r as f64 + 0.5) * RES;
+                    mnx = mnx.min(x);
+                    mxx = mxx.max(x);
+                    mny = mny.min(y);
+                    mxy = mxy.max(y);
                 }
-                by_z.insert(k, e);
             }
         }
         let (mnx, mxx, mny, mxy) = if mnx.is_finite() {
@@ -391,13 +415,24 @@ fn fill_ring(pts: &[[f64; 2]], w: usize, h: usize, ox: f64, oy: f64, res: f64) -
 
 /// 多源 BFS：每个单元到最近背景（false）单元的距离（mm）。
 fn distance_to_background(mask: &[bool], w: usize, h: usize) -> Vec<f64> {
+    let seeds: Vec<bool> = mask.iter().map(|&b| !b).collect();
+    distance_to_seeds(&seeds, w, h)
+}
+
+/// 多源 BFS：每个单元到最近前景（true）单元的距离（mm）。
+fn distance_to_foreground(mask: &[bool], w: usize, h: usize) -> Vec<f64> {
+    distance_to_seeds(mask, w, h)
+}
+
+/// 多源 BFS：每个单元到最近种子单元的距离（mm，8 邻域）。
+fn distance_to_seeds(seeds: &[bool], w: usize, h: usize) -> Vec<f64> {
     let n = w * h;
     let res = RES;
     let mut dist = vec![f64::INFINITY; n];
     use std::collections::VecDeque;
     let mut q: VecDeque<usize> = VecDeque::new();
     for i in 0..n {
-        if !mask[i] {
+        if seeds[i] {
             dist[i] = 0.0;
             q.push_back(i);
         }
