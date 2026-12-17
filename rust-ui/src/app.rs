@@ -917,7 +917,6 @@ impl Desktop {
         self.inspector_width = prefs.inspector_width;
         self.workspace.sidebar_open = prefs.sidebar_open;
         self.workspace.inspector_open = prefs.inspector_open;
-        self.workspace.set_layouts(prefs.layouts);
         self.workspace.set_dose_orientation(prefs.dose_orientation);
         self.workspace.set_dose_image_mode(prefs.dose_image_mode);
         self.workspace.set_analysis_mode(prefs.analysis_mode);
@@ -941,7 +940,6 @@ impl Desktop {
                 inspector_width: self.inspector_width,
                 sidebar_open: self.workspace.sidebar_open,
                 inspector_open: self.workspace.inspector_open,
-                layouts: self.workspace.layouts(),
                 dose_orientation: self.workspace.dose_orientation,
                 dose_image_mode: self.workspace.dose_image_mode,
                 analysis_mode: self.workspace.analysis_mode,
@@ -2416,8 +2414,15 @@ impl Desktop {
         self.session = Some(study.session);
         self.objects = study.objects;
         self.tree_model.invalidate();
-        // 树重建后旧焦点失效，清除避免指向不存在的行。
-        self.tree_focus = None;
+        // 对象集合不随 RT 选择变化，焦点键通常仍有效；保留焦点使「信息」面板在
+        // RD/RP 切换后持续联动，仅当键失效（如切换患者）才清除。
+        let focus = self.tree_focus.take();
+        if focus
+            .as_deref()
+            .is_some_and(|key| self.node_info(key).is_some())
+        {
+            self.tree_focus = focus;
+        }
         if !same_structure {
             self.meshes.clear();
             self.mesh_bounds.clear();
@@ -5076,7 +5081,12 @@ impl Desktop {
             }
             SelectedTreeTarget::Dose => {
                 if let Some(data) = &self.data {
-                    if let Some(info) = self.dose_basic_info(data) {
+                    let label = self
+                        .tree_focus
+                        .as_deref()
+                        .and_then(|key| self.object_index_for_key(key))
+                        .map(|index| self.objects[index].label.clone());
+                    if let Some(info) = self.dose_basic_info(data, label.as_deref()) {
                         view = view.child(info);
                     }
                 }
@@ -5971,45 +5981,47 @@ impl Desktop {
         area.into_any_element()
     }
 
-    /// 剂量基础信息（原侧栏 RD 区面板）。
-    fn dose_basic_info(&self, data: &DicomData) -> Option<AnyElement> {
+    /// 剂量基础信息（原侧栏 RD 区面板）；`rd_label` 为选中剂量对象的显示名。
+    fn dose_basic_info(&self, data: &DicomData, rd_label: Option<&str>) -> Option<AnyElement> {
         let grid = data.dose_grid.as_ref()?;
         let shape = grid.shape();
-        Some(
-            div()
-                .id("dose-basic-info")
-                .min_w_0()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(0x18232e))
-                .border_1()
-                .border_color(rgb(0x344b5f))
-                .text_color(rgb(0xc5d5e3))
-                .text_xs()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(format!(
-                    "{}: {:.2} Gy",
-                    self.s().text("网格最大剂量"),
-                    data.total_dose
-                ))
-                .child(format!(
-                    "{}: {} × {} × {}",
-                    self.s().text("剂量网格"),
-                    shape[2],
-                    shape[1],
-                    shape[0]
-                ))
-                .child(format!(
-                    "{}: {:.2} × {:.2} × {:.2} mm",
-                    self.s().text("体素间距"),
-                    data.dose_spacing.0,
-                    data.dose_spacing.1,
-                    data.dose_spacing.2
-                ))
-                .into_any_element(),
-        )
+        let mut info = div()
+            .id("dose-basic-info")
+            .min_w_0()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(0x18232e))
+            .border_1()
+            .border_color(rgb(0x344b5f))
+            .text_color(rgb(0xc5d5e3))
+            .text_xs()
+            .flex()
+            .flex_col()
+            .gap_1();
+        if let Some(label) = rd_label.filter(|l| !l.trim().is_empty()) {
+            info = info.child(format!("{}: {}", self.s().text("剂量"), label));
+        }
+        info = info
+            .child(format!(
+                "{}: {:.2} Gy",
+                self.s().text("网格最大剂量"),
+                data.total_dose
+            ))
+            .child(format!(
+                "{}: {} × {} × {}",
+                self.s().text("剂量网格"),
+                shape[2],
+                shape[1],
+                shape[0]
+            ))
+            .child(format!(
+                "{}: {:.2} × {:.2} × {:.2} mm",
+                self.s().text("体素间距"),
+                data.dose_spacing.0,
+                data.dose_spacing.1,
+                data.dose_spacing.2
+            ));
+        Some(info.into_any_element())
     }
 
     /// Beam 信息（原侧栏 RP 区面板）。
@@ -6030,6 +6042,7 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap_2()
+            .child(format!("{}: {}", self.s().text("计划"), data.plan_name))
             .child(format!("{}: {}", self.s().text("分次数"), data.fractions));
         if data.beams().is_empty() {
             info = info.child(self.s().text("暂无 Beam 信息"));
@@ -6876,6 +6889,7 @@ impl Render for Desktop {
             .flex()
             .flex_shrink_0()
             .flex_wrap()
+            .items_center()
             .gap_1()
             .px_2()
             .py_1()

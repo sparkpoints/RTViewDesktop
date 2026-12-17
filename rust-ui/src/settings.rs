@@ -1,7 +1,7 @@
 //! 用户偏好持久化：语言、右侧模块面板开关/展开状态与工作区偏好，共用 settings.conf 键值行。
 use crate::lang::Lang;
 use crate::modules::{Module, ModulePrefs};
-use crate::workspace::{AnalysisMode, DoseImageMode, DoseOrientation, ViewerLayout, WorkspaceTab};
+use crate::workspace::{AnalysisMode, DoseImageMode, DoseOrientation};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
@@ -19,15 +19,14 @@ pub const INSPECTOR_WIDTH_DEFAULT: f32 = 260.;
 pub const PANEL_WIDTH_MIN: f32 = 200.;
 pub const PANEL_WIDTH_MAX: f32 = 600.;
 
-/// 工作区呈现偏好：面板开关/宽度、各标签页布局与剂量/DVH 显示选项。
-/// 只存可重启恢复的稳态选项；最大化、紧凑面板等瞬时状态不落盘。
+/// 工作区呈现偏好：面板开关/宽度与剂量/DVH 显示选项。
+/// 只存可重启恢复的稳态选项；布局、最大化、紧凑面板等呈现状态不落盘，启动时回到各页默认。
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkspacePrefs {
     pub sidebar_width: f32,
     pub inspector_width: f32,
     pub sidebar_open: bool,
     pub inspector_open: bool,
-    pub layouts: [ViewerLayout; 4],
     pub dose_orientation: DoseOrientation,
     pub dose_image_mode: DoseImageMode,
     pub analysis_mode: AnalysisMode,
@@ -41,7 +40,6 @@ impl Default for WorkspacePrefs {
             inspector_width: INSPECTOR_WIDTH_DEFAULT,
             sidebar_open: true,
             inspector_open: false,
-            layouts: WorkspaceTab::ALL.map(|(tab, _, _)| tab.default_layout()),
             dose_orientation: DoseOrientation::Vertical,
             dose_image_mode: DoseImageMode::Axial,
             analysis_mode: AnalysisMode::SideBySide,
@@ -178,12 +176,6 @@ pub fn load_all_from(path: &Path) -> Preferences {
         inspector_width: width("inspector_width", INSPECTOR_WIDTH_DEFAULT),
         sidebar_open: flag("sidebar_open", true),
         inspector_open: flag("inspector_open", false),
-        layouts: WorkspaceTab::ALL.map(|(tab, _, _)| {
-            values
-                .get(&format!("layout_{}", tab.key()))
-                .and_then(|value| ViewerLayout::from_key(value))
-                .unwrap_or_else(|| tab.default_layout())
-        }),
         dose_orientation: values
             .get("dose_orientation")
             .and_then(|value| DoseOrientation::from_key(value))
@@ -224,7 +216,7 @@ fn save_to_inner(path: &Path, lang: Lang) -> io::Result<()> {
 }
 
 fn save_all_to_inner(path: &Path, prefs: &Preferences) -> io::Result<()> {
-    let mut updates = Vec::with_capacity(Module::ALL.len() + WorkspaceTab::ALL.len() + 12);
+    let mut updates = Vec::with_capacity(Module::ALL.len() + 12);
     updates.push(("lang".to_string(), prefs.lang.code().to_string()));
     for module in Module::ALL {
         updates.push((
@@ -265,12 +257,6 @@ fn save_all_to_inner(path: &Path, prefs: &Preferences) -> io::Result<()> {
         }
         .to_string(),
     ));
-    for (ix, (tab, _, _)) in WorkspaceTab::ALL.iter().enumerate() {
-        updates.push((
-            format!("layout_{}", tab.key()),
-            workspace.layouts[ix].key().to_string(),
-        ));
-    }
     updates.push((
         "dose_orientation".to_string(),
         workspace.dose_orientation.key().to_string(),
@@ -512,7 +498,6 @@ mod tests {
         prefs.workspace.inspector_width = 300.;
         prefs.workspace.sidebar_open = false;
         prefs.workspace.inspector_open = true;
-        prefs.workspace.layouts[2] = ViewerLayout::Dvh;
         prefs.workspace.dose_orientation = DoseOrientation::Horizontal;
         prefs.workspace.dose_image_mode = DoseImageMode::ThreeView;
         prefs.workspace.analysis_mode = AnalysisMode::Statistics;
@@ -527,7 +512,7 @@ mod tests {
         let path = directory.config();
         fs::write(
             &path,
-            "sidebar_width=abc\ninspector_width=99999\nsidebar_open=maybe\nlayout_dose=bogus\ndose_orientation=sideways\ndvh_sort=\n",
+            "sidebar_width=abc\ninspector_width=99999\nsidebar_open=maybe\ndose_orientation=sideways\ndvh_sort=\n",
         )
         .unwrap();
         let workspace = load_all_from(&path).workspace;
@@ -536,15 +521,6 @@ mod tests {
         assert_eq!(workspace.inspector_width, PANEL_WIDTH_MAX);
         assert!(!workspace.sidebar_open);
         assert!(!workspace.inspector_open);
-        // Dose 页槽位随标签顺序变化；按 key 定位，避免硬编码索引。
-        let dose_ix = WorkspaceTab::ALL
-            .iter()
-            .position(|(tab, _, _)| *tab == WorkspaceTab::Dose)
-            .unwrap();
-        assert_eq!(
-            workspace.layouts[dose_ix],
-            WorkspaceTab::Dose.default_layout()
-        );
         assert_eq!(workspace.dose_orientation, DoseOrientation::Vertical);
         assert_eq!(workspace.dvh_sort, "");
     }

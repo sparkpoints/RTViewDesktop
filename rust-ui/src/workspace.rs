@@ -37,7 +37,7 @@ impl WorkspaceTab {
     pub fn default_layout(self) -> ViewerLayout {
         match self {
             Self::Structures | Self::Sfrt => ViewerLayout::ImageStack,
-            Self::Dose => ViewerLayout::DoseDvh,
+            Self::Dose => ViewerLayout::Dvh,
             Self::ThreeD => ViewerLayout::Wireframe,
         }
     }

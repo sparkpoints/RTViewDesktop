@@ -474,7 +474,7 @@ fn native_menu_commands_route_to_main_desktop_from_stats_window(cx: &mut TestApp
             desktop.read(cx).workspace.tab,
             crate::workspace::WorkspaceTab::Dose
         );
-        assert_eq!(desktop.read(cx).workspace.layout, Mode::DoseDvh);
+        assert_eq!(desktop.read(cx).workspace.layout, Mode::Dvh);
     });
     cx.update_window(stats, |_, window, cx| {
         window.dispatch_action(Box::new(super::View2DSingle), cx)
@@ -1570,8 +1570,10 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
             window,
             cx,
         );
-        assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::DoseDvh);
+        assert_eq!(desktop.read(cx).workspace.layout, ViewerLayout::Dvh);
         assert!(desktop.read(cx).workspace.shows_dvh());
+        // 默认布局已改为纯 DVH；几何段显式切回影像+DVH 验证分面与拖拽。
+        run_menu(&desktop, crate::menus::MenuCommand::ViewDoseDvh, window, cx);
         assert_eq!(
             desktop.read(cx).workspace.dose_orientation,
             crate::workspace::DoseOrientation::Vertical
@@ -1679,6 +1681,8 @@ fn workspace_navigation_preserves_data_frames_curves_cache_and_tickets(cx: &mut 
             window,
             cx,
         );
+        // ResetLayout 已将 Dose 页默认布局重置为纯 DVH；显式恢复影像+DVH 以验证侧栏收起后影像加宽。
+        run_menu(&desktop, crate::menus::MenuCommand::ViewDoseDvh, window, cx);
         run_menu(
             &desktop,
             crate::menus::MenuCommand::ToggleSidebar,
@@ -1851,6 +1855,94 @@ fn panel_edges_and_shortcut_bindings_restore_collapsed_panels(cx: &mut TestAppCo
     .unwrap();
 }
 
+/// 指定 modality 首个对象的树键；驱动「信息」面板选择联动。
+fn object_tree_key(view: &Desktop, modality: &str) -> String {
+    let index = view
+        .objects
+        .iter()
+        .position(|object| object.modality == modality)
+        .unwrap_or_else(|| panic!("缺少 {modality} 对象"));
+    fn find(nodes: &[crate::display_tree::DisplayNode], index: usize) -> Option<String> {
+        for node in nodes {
+            if node.object == Some(index) {
+                return Some(node.key.clone());
+            }
+            if let Some(key) = find(&node.children, index) {
+                return Some(key);
+            }
+        }
+        None
+    }
+    let nodes = view
+        .tree_model
+        .nodes(&view.objects, view.data.as_deref(), view.lang);
+    find(&nodes, index).unwrap_or_else(|| panic!("缺少 {modality} 树节点"))
+}
+
+#[gpui_kit::test]
+fn tree_focus_survives_rt_switch_and_info_panel_tracks_dose_and_plan(cx: &mut TestAppContext) {
+    use crate::{display_tree::TreeEvent, tasks::CpuPool};
+    let (handle, desktop) = setup(cx);
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, window, cx| {
+        // 打开检查器使「信息」面板参与渲染；未选择时仅回退概要。
+        run_menu(
+            &desktop,
+            crate::menus::MenuCommand::ToggleInspector,
+            window,
+            cx,
+        );
+        let (tx, rx) = async_channel::bounded(8);
+        let dose_key = desktop.update(cx, |view, cx| {
+            view.pool = CpuPool::new(7, 1);
+            view.tx = tx;
+            let key = object_tree_key(view, "RTDOSE");
+            view.apply_tree_event(TreeEvent::Activate(key.clone()), cx);
+            key
+        });
+        // 加载完成可能附带切片/计算事件，仅拾取关心的 Loaded。
+        let next_loaded = |rx: &async_channel::Receiver<Event>| loop {
+            if let event @ Event::Loaded(_, _) = rx.recv_blocking().unwrap() {
+                return event;
+            }
+        };
+        desktop.update(cx, |view, cx| view.receive(next_loaded(&rx), cx));
+        // RT 切换加载完成后焦点保留，「信息」面板才能持续联动剂量；
+        // 旧实现每次加载都清除焦点，面板只能显示回退概要。
+        desktop.update(cx, |view, _| {
+            assert_eq!(view.tree_focus.as_deref(), Some(dose_key.as_str()));
+            assert!(matches!(
+                view.selected_tree_target(),
+                super::SelectedTreeTarget::Dose
+            ));
+            let data = view.data.as_ref().unwrap();
+            assert!(view.dose_basic_info(data, Some("RD")).is_some());
+        });
+
+        let plan_key = desktop.update(cx, |view, cx| {
+            let key = object_tree_key(view, "RTPLAN");
+            view.apply_tree_event(TreeEvent::Activate(key.clone()), cx);
+            key
+        });
+        desktop.update(cx, |view, cx| view.receive(next_loaded(&rx), cx));
+        desktop.update(cx, |view, _| {
+            assert_eq!(view.tree_focus.as_deref(), Some(plan_key.as_str()));
+            assert!(matches!(
+                view.selected_tree_target(),
+                super::SelectedTreeTarget::Plan
+            ));
+            let data = view.data.as_ref().unwrap();
+            assert!(view.beam_info(data).is_some());
+        });
+        // 以新状态执行一次渲染，确认信息面板无渲染错误。
+        window.render_frame(cx);
+        desktop.update(cx, |view, _| {
+            view.pool.shutdown().recv_blocking().unwrap();
+        });
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn workspace_context_and_responsive_layout_matrix(cx: &mut TestAppContext) {
     use crate::{tasks::CpuPool, workspace::CompactPanel};
@@ -1914,6 +2006,8 @@ fn workspace_context_and_responsive_layout_matrix(cx: &mut TestAppContext) {
                     window,
                     cx,
                 );
+                // Dose 页默认布局为纯 DVH；几何矩阵显式验证影像+DVH 分面。
+                run_menu(&desktop, crate::menus::MenuCommand::ViewDoseDvh, window, cx);
                 window.render_frame(cx);
                 window.render_frame(cx);
                 for id in ["sidebar-toggle", "inspector-toggle", "layout-dose-dvh"] {
@@ -3946,7 +4040,9 @@ fn dvh_ui_analysis_layout_changes_preserve_batch_and_restore_defaults(cx: &mut T
             let (plot, _) = view.plot_series();
             let ticket = view.requests.start(5);
             view.workspace.select(WorkspaceTab::Dose);
-            assert_eq!(view.workspace.layout, Mode::DoseDvh);
+            assert_eq!(view.workspace.layout, Mode::Dvh);
+            // 剂量图像模式/排列仅影响影像+DVH 布局；显式切换后验证分面可见性。
+            view.workspace.set_layout(Mode::DoseDvh);
             for orientation in [DoseOrientation::Horizontal, DoseOrientation::Vertical] {
                 view.workspace.set_dose_orientation(orientation);
                 assert_eq!(view.workspace.dose_orientation, orientation);
