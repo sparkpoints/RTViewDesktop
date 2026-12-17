@@ -6170,6 +6170,7 @@ dependencies = [
  "rtview-core",
  "serde",
  "serde_json",
+ "sfrt-core",
 ]
 
 [[package]]

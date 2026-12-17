@@ -35,6 +35,9 @@ use rtview_core::{
     CoreError, DicomData, DvhCurve, MeshGenerator, Orientation, RoiId, RtObjectInfo, RtSelection,
     SliceRequest, SliceResult, StudySession, Wireframe, compute_dvh, compute_slice, export_csv,
 };
+use sfrt_core::{
+    LatticePattern, RingsConfig, RoiInput, ScartMode, SfRtAlgorithm, SfRtRequest, SfRtResult,
+};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::{
     cell::{Cell, RefCell},
@@ -55,6 +58,31 @@ const AXES: [usize; 3] = [2, 1, 0];
 
 /// DVH 曲线流渲染通知的最大频率：批量计算期间按 100ms 节流，避免逐曲线全量重算绘图。
 const CURVE_NOTIFY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// SFRT 参数输入默认值：Lattice R/D、SCART 数值、Tomo 半径/层间距/厚度/margin/体积比。
+const SFRT_INPUT_DEFAULTS: [&str; 8] = ["5", "7.5", "3", "5", "2.5", "1", "2", "0.05"];
+
+/// SFRT 新生成 ROI 的调色板（按生成顺序循环取色）。
+const SFRT_COLORS: [[u8; 3]; 6] = [
+    [57, 135, 229],
+    [217, 89, 38],
+    [64, 180, 90],
+    [160, 82, 200],
+    [255, 165, 0],
+    [32, 178, 170],
+];
+
+/// Lattice 变体默认参数（radius/spacing 生成时以面板输入为准）。
+fn sfrt_lattice(pattern: LatticePattern) -> SfRtAlgorithm {
+    SfRtAlgorithm::Lattice {
+        pattern,
+        radius: 5.0,
+        spacing: 7.5,
+        offset: [0.0; 3],
+        rotation_deg: [0.0; 3],
+        clip: true,
+    }
+}
 
 /// 树当前选中目标的类型；右侧「信息」面板据此动态显示关键内容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -575,6 +603,12 @@ impl DvhExportSnapshot {
     }
 }
 
+/// SFRT 后台生成结果：轮廓及提交时的目标 ROI 名（用于 ROI 命名）。
+struct SfrtUiResult {
+    base_name: String,
+    result: SfRtResult,
+}
+
 #[derive(Clone, Copy)]
 enum TaskKind {
     Load,
@@ -582,6 +616,7 @@ enum TaskKind {
     Wash(usize),
     Projection,
     Dvh,
+    Sfrt,
 }
 
 impl TaskKind {
@@ -592,6 +627,7 @@ impl TaskKind {
             Self::Wash(axis) => axis + 7,
             Self::Projection => 4,
             Self::Dvh => 5,
+            Self::Sfrt => 10,
         }
     }
 
@@ -602,6 +638,7 @@ impl TaskKind {
             Self::Wash(_) => "色洗",
             Self::Projection => "投影",
             Self::Dvh => "DVH",
+            Self::Sfrt => "SFRT",
         }
     }
 }
@@ -677,6 +714,8 @@ enum Event {
     /// 第三字段为曲线提交时的数据版本（content_revision），用于落地过期校验（P4-2）。
     Curve(RequestTicket, DvhCurve, String),
     DvhDone(RequestTicket, Result<(), CoreError>, u128),
+    /// SFRT 生成结果；第三字段为提交时的数据版本，用于落地过期校验。
+    SfrtDone(RequestTicket, Result<SfrtUiResult, CoreError>, String),
     Exported(RequestTrace, Result<PathBuf, Message>),
     ExportRecovered(RequestTrace, Result<String, Message>),
 }
@@ -689,7 +728,8 @@ fn send_result(sender: &async_channel::Sender<Event>, event: Event) {
         | Event::Wash(_, ticket, _)
         | Event::Projection(ticket, _)
         | Event::Curve(ticket, _, _)
-        | Event::DvhDone(ticket, _, _) => ticket.trace.clone(),
+        | Event::DvhDone(ticket, _, _)
+        | Event::SfrtDone(ticket, _, _) => ticket.trace.clone(),
         Event::Exported(trace, _) | Event::ExportRecovered(trace, _) => trace.clone(),
     };
     if sender.send_blocking(event).is_err() {
@@ -722,6 +762,13 @@ pub struct Desktop {
     objects: Vec<RtObjectInfo>,
     selection: RtSelection,
     rois: Vec<RoiView>,
+    /// SFRT 面板：目标 ROI（None 时跟随树选择/首个 ROI）、算法、body/rings 开关与生成中标记。
+    sfrt_roi: Option<RoiId>,
+    sfrt_algorithm: SfRtAlgorithm,
+    sfrt_body: bool,
+    sfrt_rings: bool,
+    sfrt_generating: bool,
+    sfrt_inputs: [Entity<InputState>; 8],
     doses: IsodoseLevels,
     dose_inputs: [Entity<InputState>; 7],
     dose_display_key: Option<(bool, u32, [u32; 7])>,
@@ -1241,6 +1288,9 @@ impl Desktop {
                 InputState::new(window, cx).default_value(format!("{}", doses.percentages[i]))
             })
         });
+        let sfrt_inputs = std::array::from_fn(|i| {
+            cx.new(|cx| InputState::new(window, cx).default_value(SFRT_INPUT_DEFAULTS[i]))
+        });
         let slice_sliders = std::array::from_fn(|_| cx.new(|_| SliderState::new().max(0.)));
         let wash_slider = cx.new(|_| SliderState::new().max(100.));
         let mut subscriptions = Vec::new();
@@ -1331,8 +1381,8 @@ impl Desktop {
         let mut this = Self {
             focus,
             window: window.window_handle(),
-            pool: CpuPool::new(10, default_worker_count()),
-            requests: RequestTracker::with_trace(10, TraceRecorder::from_env()),
+            pool: CpuPool::new(11, default_worker_count()),
+            requests: RequestTracker::with_trace(11, TraceRecorder::from_env()),
             tx,
             prefs_writer: if cfg!(test) {
                 None
@@ -1346,6 +1396,19 @@ impl Desktop {
             objects: Vec::new(),
             selection: RtSelection::default(),
             rois: Vec::new(),
+            sfrt_roi: None,
+            sfrt_algorithm: SfRtAlgorithm::Lattice {
+                pattern: LatticePattern::Scp,
+                radius: 5.0,
+                spacing: 7.5,
+                offset: [0.0; 3],
+                rotation_deg: [0.0; 3],
+                clip: true,
+            },
+            sfrt_body: true,
+            sfrt_rings: false,
+            sfrt_generating: false,
+            sfrt_inputs,
             doses,
             dose_inputs,
             dose_display_key: None,
@@ -1521,6 +1584,7 @@ impl Desktop {
             Event::Slice(_, _, Ok(frame), _) => Some(frame.key.data_revision.as_str()),
             Event::Wash(_, _, Ok(frame)) => Some(frame.key.data_revision.as_str()),
             Event::Curve(_, _, revision) => Some(revision.as_str()),
+            Event::SfrtDone(_, Ok(_), revision) => Some(revision.as_str()),
             _ => None,
         }
     }
@@ -1606,6 +1670,7 @@ impl Desktop {
                 self.dvh_cache.get_mut().curves_reset();
                 self.tracker = None;
             }
+            TaskKind::Sfrt => self.sfrt_generating = false,
         }
         self.status = Message::task_failed(kind.label(), failure.message());
     }
@@ -1639,7 +1704,8 @@ impl Desktop {
                 match &event {
                     Event::Slice(_, ticket, _, _)
                     | Event::Wash(_, ticket, _)
-                    | Event::Curve(ticket, _, _) => {
+                    | Event::Curve(ticket, _, _)
+                    | Event::SfrtDone(ticket, _, _) => {
                         ticket.trace.mark(Stage::StaleResult);
                         ticket.trace.finish(Outcome::Stale);
                     }
@@ -1668,6 +1734,9 @@ impl Desktop {
             Event::Curve(ticket, _, _) => self.observe_result(5, ticket, None),
             Event::DvhDone(ticket, result, _) => {
                 self.observe_result(5, ticket, Some(result_outcome(result)))
+            }
+            Event::SfrtDone(ticket, result, _) => {
+                self.observe_result(10, ticket, Some(result_outcome(result)))
             }
             Event::ExportRecovered(trace, result) => (
                 trace.clone(),
@@ -1838,6 +1907,16 @@ impl Desktop {
                 // 计算完成自动打开并展开 DVH 模块，便于查看曲线与统计。
                 if succeeded {
                     self.reveal_module(Module::Dvh, cx);
+                }
+            }
+            Event::SfrtDone(ticket, result, _) if self.requests.is_current(10, &ticket) => {
+                self.sfrt_generating = false;
+                match result {
+                    Ok(ui) => self.apply_sfrt_result(ui, cx),
+                    Err(error) => {
+                        self.status = Message::failure("sfrt_failed", error);
+                        cx.notify();
+                    }
                 }
             }
             Event::Exported(_, result) => {
@@ -2311,6 +2390,7 @@ impl Desktop {
         }
         self.loading = false;
         self.computing_dvh = false;
+        self.sfrt_generating = false;
         self.status = "已取消后台任务".into();
         self.request_slices();
         self.request_projection();
@@ -3774,22 +3854,610 @@ impl Desktop {
             .into_any_element()
     }
 
-    /// SFRT 工作区占位：本分支未集成 SFRT 引擎，仅显示提示。
-    fn sfrt_panel(&self, _cx: &mut Context<Self>) -> AnyElement {
+    /// SFRT 轮廓生成面板：目标 ROI、算法与参数、生成与导出；
+    /// 结果追加到会话 ROI 工作副本（仅内存），可经「导出结构集」写回 RTSTRUCT。
+    fn sfrt_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let labels = self.s();
-        div()
+        let interactive = self.sfrt_interactive();
+        let mut view = div()
             .id("sfrt-panel")
             .flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
+            .gap_3()
+            .p_4()
+            .overflow_y_scroll()
             .bg(rgb(0x080b10))
-            .child(labels.text("SFRT 工作流尚未在本分支集成"))
-            .into_any_element()
+            .child(
+                div()
+                    .text_lg()
+                    .text_color(rgb(0x9faebe))
+                    .child(labels.text("SFRT 轮廓生成")),
+            );
+        // 数据未就绪时保留完整面板结构，仅禁用控件并在提示区说明原因（避免面板坍缩）。
+        // 顶栏：目标 ROI 与算法下拉（换行排布）。
+        let owner = cx.entity().downgrade();
+        let target = self.sfrt_target();
+        let target_id = target.map(|roi| roi.id.clone());
+        let target_label = match target {
+            Some(roi) => format!("{} #{}", roi.name, roi.id.number),
+            None => labels.text("未选择").to_string(),
+        };
+        let choices: Vec<(RoiId, String)> = self
+            .rois
+            .iter()
+            .map(|roi| (roi.id.clone(), format!("{} #{}", roi.name, roi.id.number)))
+            .collect();
+        let algo_owner = cx.entity().downgrade();
+        let current_algo = self.sfrt_algorithm_label();
+        view = view.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x_4()
+                .gap_y_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_sm().child(labels.text("目标 ROI")))
+                        .child(
+                            button("sfrt-target", format!("{target_label} ▾"), false)
+                                .w(px(200.))
+                                .min_w_0()
+                                .truncate()
+                                .disabled(!interactive)
+                                .tooltip(labels.text("选择生成目标 ROI"))
+                                .dropdown_menu(move |menu, _, _| {
+                                    let mut menu = menu;
+                                    for (id, label) in &choices {
+                                        let owner = owner.clone();
+                                        let id = id.clone();
+                                        let checked = target_id.as_ref() == Some(&id);
+                                        menu = menu.item(
+                                            PopupMenuItem::new(label.clone())
+                                                .checked(checked)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = owner.update(cx, |this, cx| {
+                                                        this.sfrt_roi = Some(id.clone());
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_sm().child(labels.text("算法")))
+                        .child(
+                            button("sfrt-algorithm", format!("{current_algo} ▾"), false)
+                                .w(px(150.))
+                                .min_w_0()
+                                .truncate()
+                                .disabled(!interactive)
+                                .tooltip(
+                                    labels.text("选择生成算法；CVT3D / NACVT / SFRTO 为第二批规划"),
+                                )
+                                .dropdown_menu(move |menu, _, _| {
+                                    let mut menu = menu;
+                                    for (index, label, enabled) in [
+                                        (0, "SCP", true),
+                                        (1, "AC", true),
+                                        (2, "HCP", true),
+                                        (3, "CVT3D", false),
+                                        (4, "NACVT", false),
+                                        (5, "SFRTO", false),
+                                        (6, "SCART", true),
+                                        (7, "SFRTtomo", true),
+                                    ] {
+                                        let algo_owner = algo_owner.clone();
+                                        let checked = enabled && current_algo == label;
+                                        menu = menu.item(
+                                            PopupMenuItem::new(label)
+                                                .checked(checked)
+                                                .disabled(!enabled)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = algo_owner.update(cx, |this, cx| {
+                                                        this.sfrt_algorithm = match index {
+                                                            0 => sfrt_lattice(LatticePattern::Scp),
+                                                            1 => sfrt_lattice(LatticePattern::Ac),
+                                                            2 => sfrt_lattice(LatticePattern::Hcp),
+                                                            6 => SfRtAlgorithm::Scart {
+                                                                mode: ScartMode::Margin { mm: 3.0 },
+                                                                shell: false,
+                                                            },
+                                                            _ => SfRtAlgorithm::TomoDisk {
+                                                                radius: 5.0,
+                                                                spacing_z: 2.5,
+                                                                thickness: 1.0,
+                                                                margin: 2.0,
+                                                                target_ratio: Some(0.05),
+                                                            },
+                                                        };
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ),
+                ),
+        );
+        // 参数与开关网格（按算法显示对应项，紧凑换行排布）。
+        let mut controls = div().flex().flex_wrap().items_center().gap_x_4().gap_y_2();
+        match &self.sfrt_algorithm {
+            SfRtAlgorithm::Lattice { clip, .. } => {
+                controls = controls
+                    .child(self.sfrt_param_cell(0, "球半径 R", "mm"))
+                    .child(self.sfrt_param_cell(1, "间距 D", "mm"))
+                    .child(
+                        button(
+                            "sfrt-clip",
+                            format!("裁剪至 ROI · {}", if *clip { "开" } else { "关" }),
+                            *clip,
+                        )
+                        .disabled(!interactive)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let SfRtAlgorithm::Lattice { clip, .. } = &mut this.sfrt_algorithm {
+                                *clip = !*clip;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "sfrt-body",
+                            format!("body 环 · {}", if self.sfrt_body { "开" } else { "关" }),
+                            self.sfrt_body,
+                        )
+                        .disabled(!interactive)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sfrt_body = !this.sfrt_body;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "sfrt-rings",
+                            format!("等值环 · {}", if self.sfrt_rings { "开" } else { "关" }),
+                            self.sfrt_rings,
+                        )
+                        .disabled(!interactive)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sfrt_rings = !this.sfrt_rings;
+                            cx.notify();
+                        })),
+                    );
+            }
+            SfRtAlgorithm::Scart { mode, shell } => {
+                let shell = *shell;
+                let (name, unit) = match mode {
+                    ScartMode::Margin { .. } => ("边界 Margin", "mm"),
+                    ScartMode::VolumeFraction { .. } => ("体积分数", "0–1"),
+                };
+                let mode_label = match mode {
+                    ScartMode::Margin { .. } => "固定边界",
+                    ScartMode::VolumeFraction { .. } => "体积百分比",
+                };
+                let mode_owner = cx.entity().downgrade();
+                controls = controls
+                    .child(self.sfrt_param_cell(2, name, unit))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_sm().child(labels.text("模式")))
+                            .child(
+                                button("sfrt-scart-mode", format!("{mode_label} ▾"), false)
+                                    .w(px(110.))
+                                    .disabled(!interactive)
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let mut menu = menu;
+                                        for (index, label) in [(0, "固定边界"), (1, "体积百分比")]
+                                        {
+                                            let mode_owner = mode_owner.clone();
+                                            menu = menu.item(PopupMenuItem::new(label).on_click(
+                                                move |_, _, cx| {
+                                                    let _ = mode_owner.update(cx, |this, cx| {
+                                                        this.sfrt_algorithm = match index {
+                                                            0 => SfRtAlgorithm::Scart {
+                                                                mode: ScartMode::Margin { mm: 3.0 },
+                                                                shell,
+                                                            },
+                                                            _ => SfRtAlgorithm::Scart {
+                                                                mode: ScartMode::VolumeFraction {
+                                                                    fraction: 0.05,
+                                                                },
+                                                                shell,
+                                                            },
+                                                        };
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            ));
+                                        }
+                                        menu
+                                    }),
+                            ),
+                    )
+                    .child(
+                        button(
+                            "sfrt-shell",
+                            format!("低剂量壳 · {}", if shell { "开" } else { "关" }),
+                            shell,
+                        )
+                        .disabled(!interactive)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let SfRtAlgorithm::Scart { shell, .. } = &mut this.sfrt_algorithm {
+                                *shell = !*shell;
+                            }
+                            cx.notify();
+                        })),
+                    );
+            }
+            SfRtAlgorithm::TomoDisk { .. } => {
+                controls = controls
+                    .child(self.sfrt_param_cell(3, "盘半径", "mm"))
+                    .child(self.sfrt_param_cell(4, "层间距", "mm"))
+                    .child(self.sfrt_param_cell(5, "盘厚度", "mm"))
+                    .child(self.sfrt_param_cell(6, "边界 Margin", "mm"))
+                    .child(self.sfrt_param_cell(7, "体积比", "0–1"));
+            }
+        }
+        view = view.child(controls);
+        // 操作行与提示区：数据未就绪时显示原因；说明结果仅内存与第二批算法。
+        let reason = if self.session.is_none() {
+            Some("请先加载患者数据")
+        } else if self.loading {
+            Some("正在加载…")
+        } else if self.rois.is_empty() {
+            Some("暂无可用 ROI 结构")
+        } else {
+            None
+        };
+        let mut hint = div().flex_col().gap_1();
+        if let Some(reason) = reason {
+            hint = hint.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xd9a441))
+                    .child(labels.text(reason)),
+            );
+        }
+        view.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    button("sfrt-create", labels.text("生成"), false)
+                        .disabled(!interactive || self.sfrt_generating)
+                        .on_click(cx.listener(|this, _, _, cx| this.create_sfrt(cx))),
+                )
+                .child(
+                    button("sfrt-export", labels.text("导出结构集"), false)
+                        .disabled(!interactive || self.exporting)
+                        .on_click(cx.listener(|this, _, _, cx| this.export_structure_set(cx))),
+                ),
+        )
+        .child(
+            hint.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x6b7a8a))
+                    .child(labels.text(
+                        "生成结果仅追加到当前 ROI 工作副本（内存，不落盘）；「导出结构集」写回 RTSTRUCT。CVT3D / NACVT / SFRTO 为第二批规划算法。",
+                    )),
+            ),
+        )
+        .into_any_element()
+    }
+
+    /// SFRT 面板是否可交互：已加载会话、非加载中且存在 ROI 结构。
+    fn sfrt_interactive(&self) -> bool {
+        self.session.is_some() && !self.loading && !self.rois.is_empty()
+    }
+
+    /// 当前算法的显示名（与算法下拉菜单项一致）。
+    fn sfrt_algorithm_label(&self) -> &'static str {
+        match &self.sfrt_algorithm {
+            SfRtAlgorithm::Lattice { pattern, .. } => match pattern {
+                LatticePattern::Scp => "SCP",
+                LatticePattern::Ac => "AC",
+                LatticePattern::Hcp => "HCP",
+            },
+            SfRtAlgorithm::Scart { .. } => "SCART",
+            SfRtAlgorithm::TomoDisk { .. } => "SFRTtomo",
+        }
+    }
+
+    /// 单个 SFRT 参数输入单元：标签 + 输入框 + 单位（紧凑布局，供换行网格使用）。
+    fn sfrt_param_cell(
+        &self,
+        index: usize,
+        name: &'static str,
+        unit: &'static str,
+    ) -> impl IntoElement {
+        let labels = self.s();
+        let disabled = !self.sfrt_interactive();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().text_sm().child(labels.text(name)))
+            .child(
+                Input::new(&self.sfrt_inputs[index])
+                    .small()
+                    .w(px(64.))
+                    .disabled(disabled),
+            )
+            .child(div().text_xs().text_color(rgb(0x6b7a8a)).child(unit))
+    }
+
+    /// SFRT 目标 ROI：显式选择优先，其次树当前选择，最后首个 ROI。
+    fn sfrt_target(&self) -> Option<&RoiView> {
+        self.sfrt_roi
+            .as_ref()
+            .and_then(|id| self.rois.iter().find(|roi| roi.id == *id))
+            .or_else(|| {
+                self.selected_roi
+                    .as_ref()
+                    .and_then(|id| self.rois.iter().find(|roi| roi.id == *id))
+            })
+            .or_else(|| self.rois.first())
+    }
+
+    /// 读取并校验 SFRT 参数输入；失败时写状态栏并返回 None。
+    fn sfrt_param(
+        &mut self,
+        cx: &mut Context<Self>,
+        index: usize,
+        name: &str,
+        positive: bool,
+    ) -> Option<f64> {
+        let text = self.sfrt_inputs[index].read(cx).value().to_string();
+        match text.parse::<f64>() {
+            Ok(value) if value.is_finite() && (!positive || value > 0.) => Some(value),
+            _ => {
+                self.status = if positive {
+                    format!("{name} 必须是有限正数")
+                } else {
+                    format!("{name} 必须是有限数")
+                }
+                .into();
+                None
+            }
+        }
+    }
+
+    /// 由面板输入构建算法参数（数值以输入为准，变体结构以当前选择为准）。
+    fn sfrt_build_algorithm(&mut self, cx: &mut Context<Self>) -> Option<SfRtAlgorithm> {
+        let template = self.sfrt_algorithm.clone();
+        match template {
+            SfRtAlgorithm::Lattice { pattern, clip, .. } => {
+                let radius = self.sfrt_param(cx, 0, "球半径 R", true)?;
+                let spacing = self.sfrt_param(cx, 1, "间距 D", true)?;
+                Some(SfRtAlgorithm::Lattice {
+                    pattern,
+                    radius,
+                    spacing,
+                    offset: [0.0; 3],
+                    rotation_deg: [0.0; 3],
+                    clip,
+                })
+            }
+            SfRtAlgorithm::Scart { mode, shell } => {
+                let mode = match mode {
+                    ScartMode::Margin { .. } => ScartMode::Margin {
+                        mm: self.sfrt_param(cx, 2, "边界 Margin", true)?,
+                    },
+                    ScartMode::VolumeFraction { .. } => {
+                        let fraction = self.sfrt_param(cx, 2, "体积分数", false)?;
+                        if !(fraction > 0. && fraction < 1.) {
+                            self.status = "体积分数必须在 0 到 1 之间".into();
+                            return None;
+                        }
+                        ScartMode::VolumeFraction { fraction }
+                    }
+                };
+                Some(SfRtAlgorithm::Scart { mode, shell })
+            }
+            SfRtAlgorithm::TomoDisk { .. } => {
+                let radius = self.sfrt_param(cx, 3, "盘半径", true)?;
+                let spacing_z = self.sfrt_param(cx, 4, "层间距", true)?;
+                let thickness = self.sfrt_param(cx, 5, "盘厚度", true)?;
+                let margin = self.sfrt_param(cx, 6, "边界 Margin", true)?;
+                let ratio_text = self.sfrt_inputs[7].read(cx).value().to_string();
+                let target_ratio = if ratio_text.trim().is_empty() {
+                    None
+                } else {
+                    match ratio_text.parse::<f64>() {
+                        Ok(value) if value.is_finite() && value > 0. => Some(value),
+                        _ => {
+                            self.status = "体积比必须是有限正数或留空".into();
+                            return None;
+                        }
+                    }
+                };
+                Some(SfRtAlgorithm::TomoDisk {
+                    radius,
+                    spacing_z,
+                    thickness,
+                    margin,
+                    target_ratio,
+                })
+            }
+        }
+    }
+
+    /// SFRT 生成：由目标 ROI 与参数构建请求，提交后台 lane 10。
+    fn create_sfrt(&mut self, cx: &mut Context<Self>) {
+        if self.loading || self.sfrt_generating {
+            return;
+        }
+        let Some(data) = self.data.clone() else {
+            self.status = "未加载研究".into();
+            cx.notify();
+            return;
+        };
+        if self.session.is_none() {
+            self.status = "无研究会话".into();
+            cx.notify();
+            return;
+        }
+        let Some(target) = self.sfrt_target() else {
+            self.status = "请先选择目标 ROI".into();
+            cx.notify();
+            return;
+        };
+        let roi_id = target.id.clone();
+        let base_name = target.name.clone();
+        let Some(dicom_roi) = data.roi(&roi_id).cloned() else {
+            self.status = "目标 ROI 不存在".into();
+            cx.notify();
+            return;
+        };
+        if dicom_roi.contours.is_empty() {
+            self.status = "目标 ROI 无轮廓".into();
+            cx.notify();
+            return;
+        }
+        let Some(algorithm) = self.sfrt_build_algorithm(cx) else {
+            cx.notify();
+            return;
+        };
+        // CT 层 z 位置（患者坐标）：第 i 层位于 origin + i·dz·slice_dir。
+        let slice_dir = (
+            data.row_dir.1 * data.col_dir.2 - data.row_dir.2 * data.col_dir.1,
+            data.row_dir.2 * data.col_dir.0 - data.row_dir.0 * data.col_dir.2,
+            data.row_dir.0 * data.col_dir.1 - data.row_dir.1 * data.col_dir.0,
+        );
+        let ct_z: Vec<f64> = (0..data.slice_count)
+            .map(|i| data.origin.2 + i as f64 * data.pixel_spacing.2 * slice_dir.2)
+            .collect();
+        let request = SfRtRequest {
+            roi: RoiInput::from_dicom(&dicom_roi),
+            algorithm,
+            rings: self.sfrt_rings.then(|| RingsConfig {
+                prefix: "ring".into(),
+                distances: vec![2.0, 4.0],
+            }),
+            body: self.sfrt_body,
+            ct_z,
+        };
+        let revision = data.content_revision.clone();
+        let ticket = self.requests.start(10);
+        let tx = self.tx.clone();
+        self.sfrt_generating = true;
+        self.status = "正在生成 SFRT 轮廓…".into();
+        self.submit_task(TaskKind::Sfrt, ticket.clone(), move || {
+            let result = sfrt_core::run(&request, &ticket.cancel)
+                .map(|result| SfrtUiResult { base_name, result });
+            send_result(&tx, Event::SfrtDone(ticket, result, revision));
+        });
+        cx.notify();
+    }
+
+    /// 落地 SFRT 生成结果：ROI 追加到会话工作副本，重建 ROI 列表并失效几何与缓存。
+    fn apply_sfrt_result(&mut self, ui: SfrtUiResult, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            self.status = "无研究会话".into();
+            cx.notify();
+            return;
+        };
+        let rois = ui.result.to_dicom_rois(&ui.base_name, 1);
+        let count = rois.len();
+        if count == 0 {
+            self.status = Message::new(
+                "SFRT 结果为空：请检查参数与目标 ROI",
+                "SFRT result is empty: check parameters and target ROI",
+            );
+            cx.notify();
+            return;
+        }
+        let outcome = {
+            let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+            guard.add_rois(rois)
+        };
+        let snapshot = match outcome {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.status = Message::failure("sfrt_failed", error);
+                cx.notify();
+                return;
+            }
+        };
+        self.invalidate(false);
+        let previous: HashMap<RoiId, ([u8; 3], [bool; 3], bool)> = self
+            .rois
+            .iter()
+            .map(|roi| (roi.id.clone(), (roi.color, roi.visible, roi.dvh_selected)))
+            .collect();
+        let mut fresh = 0usize;
+        self.rois = snapshot
+            .rois
+            .iter()
+            .map(|roi| {
+                let id = snapshot.roi_id(roi);
+                match previous.get(&id) {
+                    Some((color, visible, dvh_selected)) => RoiView {
+                        id,
+                        name: roi.name.clone(),
+                        color: *color,
+                        visible: *visible,
+                        dvh_selected: *dvh_selected,
+                        picker: None,
+                    },
+                    None => {
+                        let color = SFRT_COLORS[fresh % SFRT_COLORS.len()];
+                        fresh += 1;
+                        RoiView {
+                            id,
+                            name: roi.name.clone(),
+                            color,
+                            visible: [true, true, false],
+                            dvh_selected: false,
+                            picker: None,
+                        }
+                    }
+                }
+            })
+            .collect();
+        let struct_uid = snapshot.struct_uid.clone();
+        for object in &mut self.objects {
+            if object.modality == "RTSTRUCT" && object.uid == struct_uid {
+                object.roi_count = snapshot.rois.len() as i32;
+            }
+        }
+        // 几何已变更：线框与包围盒必须重建。
+        self.meshes.clear();
+        self.mesh_bounds.clear();
+        self.bbox = None;
+        self.data = Some(snapshot);
+        self.tree_model.invalidate();
+        self.request_slices();
+        self.request_projection();
+        let stats = ui.result.stats;
+        self.status = Message::formatted(
+            "sfrt_done",
+            &[
+                format!("{}", count),
+                format!("{:.1}", stats.volume_ratio * 100.0),
+                format!("{}", stats.elapsed_ms),
+            ],
+        );
+        cx.notify();
     }
 
     fn wire_view(&self, cx: &mut Context<Self>) -> AnyElement {

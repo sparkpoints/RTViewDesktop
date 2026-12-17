@@ -930,6 +930,7 @@ fn worker_panic_clears_partial_dvh_and_allows_retry(cx: &mut TestAppContext) {
                         assert_eq!(view.slice_status[axis], super::SliceStatus::Failed);
                     }
                     TaskKind::Dvh => assert!(!view.computing_dvh),
+                    TaskKind::Sfrt => assert!(!view.sfrt_generating),
                     TaskKind::Projection | TaskKind::Wash(_) => unreachable!(),
                 }
             }
@@ -4447,4 +4448,70 @@ fn prefs_writer_coalesces_rapid_saves_and_writes_latest() {
     let writes = writes.lock().unwrap();
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].workspace.dvh_sort, expected);
+}
+
+/// SFRT 全链路：创建请求 → 后台 lane 10 生成 → SfrtDone 落地 ROI 工作副本，并渲染 SFRT 页签面板。
+#[gpui_kit::test]
+fn sfrt_create_lands_generated_rois_through_task_pipeline(cx: &mut TestAppContext) {
+    use crate::{tasks::CpuPool, workspace::WorkspaceTab};
+    use sfrt_core::{ScartMode, SfRtAlgorithm};
+    let (handle, desktop) = setup(cx);
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            view.pool = CpuPool::new(11, 1);
+            let (tx, rx) = async_channel::bounded(8);
+            view.tx = tx;
+            // SCART 小 margin：demo ROI（4×3×3mm）侵蚀 0.5mm 后产生非空 STV。
+            view.sfrt_algorithm = SfRtAlgorithm::Scart {
+                mode: ScartMode::Margin { mm: 0.5 },
+                shell: false,
+            };
+            view.sfrt_inputs[2].update(cx, |input, cx| input.set_value("0.5", window, cx));
+            let before = view.rois.len();
+            view.create_sfrt(cx);
+            assert!(view.sfrt_generating);
+            let event = rx.recv_blocking().unwrap();
+            view.receive(event, cx);
+            assert!(!view.sfrt_generating);
+            assert_eq!(view.rois.len(), before + 1);
+            let last = view.rois.last().unwrap();
+            assert!(last.visible[0] && last.visible[1] && !last.dvh_selected);
+            assert!(
+                view.data
+                    .as_ref()
+                    .unwrap()
+                    .content_revision
+                    .contains("runtime:sfrt")
+            );
+            assert!(view.status.contains("SFRT"));
+            view.pool.shutdown().recv_blocking().unwrap();
+        });
+        // 渲染 SFRT 工作区页签，验证面板构建不 panic。
+        select_workspace(&desktop, WorkspaceTab::Sfrt, window, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn sfrt_panel_keeps_algorithm_dropdown_after_target_roi_switch(cx: &mut TestAppContext) {
+    use crate::workspace::WorkspaceTab;
+    let (handle, desktop) = setup(cx);
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            // 模拟在目标 ROI 下拉中选择第二个结构。
+            view.sfrt_roi = Some(view.rois[1].id.clone());
+            cx.notify();
+        });
+        select_workspace(&desktop, WorkspaceTab::Sfrt, window, cx);
+        // 回归保护：切换目标 ROI 后面板不再因提前返回而坍缩，目标/算法下拉保持可见。
+        assert!(window.find("sfrt-algorithm").visible());
+        assert!(window.find("sfrt-target").visible());
+        desktop.update(cx, |view, _| {
+            assert_eq!(
+                view.sfrt_target().map(|roi| roi.id.clone()),
+                Some(view.rois[1].id.clone())
+            );
+        });
+    });
 }

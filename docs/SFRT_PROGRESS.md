@@ -3,7 +3,7 @@
 > 规格书：[`SFRT_MIGRATION_RUST.md`](../SFRT_MIGRATION_RUST.md)
 > 分支：`feat/sfrt`
 > 本文档由 plan 文件落地而来，并随实现进度更新「已做 / 待做」。
-> 最后更新：2026-12-15
+> 最后更新：2026-12-17
 
 ## 背景与目标
 `SFRT_MIGRATION_RUST.md` 是把 Python SFRT（立体分次放疗）顶点/轮廓生成算法迁到本 Rust+GPUI DICOM-RT viewer 的规格书。本分支实现**确定性子集**并打通完整链路：
@@ -85,23 +85,21 @@ tests/rtstruct_roundtrip.rs
 | 往返测试 | `sfrt-core/tests/rtstruct_roundtrip.rs` | demo+匹配 CT→写回→`StudySession::load` 回读断言 |
 | `DicomData` 两字段 | `rust-core/src/dicom_parser.rs` | `study_instance_uid`、`sop_instance_uids_ordered`（排序后填充）+ `ImageSliceMetadata` 捕获 study uid |
 | `add_rois` | `rust-core/src/session.rs` | 续编号 + 新 revision + registry；demo 同步填充新字段 |
+| UI 侧栏页签 | `rust-ui/src/workspace.rs` | `SidebarTab::Sfrt` + `ALL` 表接入 |
+| UI 面板/任务/事件 | `rust-ui/src/app.rs` | TaskKind::Sfrt→lane 10、CpuPool(11)、RequestTracker(11)、Event::SfrtDone、`sfrt_panel`、Create、导出、结果落地 |
+| SFRT 面板精修 | `rust-ui/src/app.rs` | 算法下拉 8 项（CVT3D/NACVT/SFRTO 置灰）、紧凑换行参数网格、数据未就绪禁用而非坍缩、`sfrt_param_cell`/`sfrt_algorithm_label`/`sfrt_interactive` |
+| 文案 | `rust-ui/src/lang.rs` | `sfrt_done`/`sfrt_failed` 格式化串（cn/en） |
+| 依赖接入 | `rust-ui/Cargo.toml`、`Cargo.lock` | `sfrt-core = { path = "../sfrt-core" }` |
 
 ### ⏳ 进行中
-| 项 | 说明 |
-|---|---|
-| 编译收敛 | 移除 spade 依赖，几何全面改 mask 基；修复 `cargo check -p sfrt-core --locked` 剩余类型错误（f32/f64、DS 精度、`FileMetaTableBuilder`、tag 常量） |
+（无——sfrt-core 编译与单测已收敛，UI 接线与面板精修完成。）
 
 ### 🕓 待做
 | 项 | 说明 |
 |---|---|
-| 几何 mask 化收尾 | `geometry/layers.rs` 去 spade，`tomo/slab.rs` 的 pick_center/erode/disk 改 mask |
-| 单测跑通 | `cargo test -p sfrt-core --locked` |
-| rust-core 回归 | `cargo test -p rtview-core --locked` |
-| UI 侧栏 | `rust-ui/src/workspace.rs` `SidebarTab::Sfrt` |
-| UI 面板/任务/事件 | `rust-ui/src/app.rs` TaskKind/lane 10、CpuPool(11,3)、with_trace(11)、Event::SfrtDone、`sfrt_panel`、Create、导出、结果落地 |
-| 文案 | `rust-ui/src/lang.rs` SFRT TEXT（cn/en） |
-| 桌面端检查 | `cargo check -p rtview-desktop --locked` |
-| 手动验证 | `--demo` 与 `testDatas/` 患者过 SCP/SCART/Tomo，查 2D/3D/导出回读 |
+| 手动验证 | `--demo` 与 `testDatas/` 患者过 SCP/SCART/Tomo，查 2D/3D/导出回读（需活动显示环境） |
+| 第二批算法 | CVT3D / NACVT / SFRTO(Auto) 实现（当前算法下拉置灰占位） |
+| 合并主干 | feat/sfrt → main（待手动验证后） |
 
 ## 验证命令
 ```bash

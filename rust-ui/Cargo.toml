@@ -10,6 +10,7 @@ metal-poc = ["dep:metal", "dep:objc"]
 
 [dependencies]
 rtview-core = { path = "../rust-core" }
+sfrt-core = { path = "../sfrt-core" }
 gpui-kit = "=0.7.3"
 image = { version = "0.25", default-features = false }
 async-channel = "2"

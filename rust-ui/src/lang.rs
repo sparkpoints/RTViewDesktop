@@ -1038,6 +1038,16 @@ const FORMATS: &[(&str, &str, &str)] = &[
         "Structure set exported to {}",
     ),
     ("export_failed", "导出失败：{}", "Export failed: {}"),
+    (
+        "sfrt_done",
+        "SFRT 生成完成：{} 个 ROI · 体积比 {}% · {} ms",
+        "SFRT done: {} ROIs · volume ratio {}% · {} ms",
+    ),
+    (
+        "sfrt_failed",
+        "SFRT 生成失败：{}",
+        "SFRT generation failed: {}",
+    ),
     ("locate_failed", "无法定位：{}", "Cannot locate: {}"),
     (
         "serialize_failed",
