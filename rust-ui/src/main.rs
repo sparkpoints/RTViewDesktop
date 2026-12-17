@@ -6,9 +6,9 @@ use gpui_kit::*;
 use rtview_desktop::{
     app::{
         ClosePatient, Desktop, Import, Quit, Reset, RevealModuleDvh, RevealModuleIsodose,
-        RevealModulePlan, RevealModuleSpatial, RevealModuleWash, RevealModuleWindow,
-        ToggleInspector, ToggleSidebar, TreeClear, TreeDown, TreeLeft, TreeRight, TreeSelect,
-        TreeUp, View2D, View2DSingle, View3D, ViewDoseDvh, ViewDvh,
+        RevealModulePlan, RevealModuleSfrt, RevealModuleSpatial, RevealModuleWash,
+        RevealModuleWindow, ToggleInspector, ToggleSidebar, TreeClear, TreeDown, TreeLeft,
+        TreeRight, TreeSelect, TreeUp, View2D, View2DSingle, View3D, ViewDoseDvh, ViewDvh,
     },
     menus, settings,
 };
@@ -81,6 +81,7 @@ fn main() {
                 KeyBinding::new("cmd-shift-4", RevealModuleDvh, None),
                 KeyBinding::new("cmd-shift-5", RevealModuleWash, None),
                 KeyBinding::new("cmd-shift-6", RevealModuleSpatial, None),
+                KeyBinding::new("cmd-shift-7", RevealModuleSfrt, None),
                 // 树键盘导航：仅当树容器聚焦（rtview-tree 上下文）时生效，不与输入框冲突。
                 KeyBinding::new("up", TreeUp, Some("rtview-tree")),
                 KeyBinding::new("down", TreeDown, Some("rtview-tree")),

@@ -597,7 +597,8 @@ fn roi_selection_keeps_tools_in_context_menu(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.within("popup-menu").click(4usize, cx);
+        // 菜单项顺序：显示 3D / 2D Solo / 定位 / 重命名 / 分隔线 / 修改颜色。
+        window.within("popup-menu").click(5usize, cx);
     })
     .unwrap();
     cx.run_until_parked();

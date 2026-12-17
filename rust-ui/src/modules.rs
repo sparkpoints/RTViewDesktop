@@ -12,17 +12,19 @@ pub enum Module {
     Dvh,
     Wash,
     Spatial,
+    Sfrt,
 }
 
 impl Module {
     /// 面板顺序即此数组顺序；新增模块需同步 ALL、key/label 与 app.rs 分发分支。
-    pub const ALL: [Module; 6] = [
+    pub const ALL: [Module; 7] = [
         Module::Plan,
         Module::Isodose,
         Module::Window,
         Module::Dvh,
         Module::Wash,
         Module::Spatial,
+        Module::Sfrt,
     ];
 
     /// 持久化与 UI 事件使用的稳定键。
@@ -34,6 +36,7 @@ impl Module {
             Module::Dvh => "dvh",
             Module::Wash => "wash",
             Module::Spatial => "spatial",
+            Module::Sfrt => "sfrt",
         }
     }
 
@@ -45,6 +48,7 @@ impl Module {
             Module::Dvh => "DVH",
             Module::Wash => "剂量叠加",
             Module::Spatial => "空间定位",
+            Module::Sfrt => "SFRT",
         }
     }
 

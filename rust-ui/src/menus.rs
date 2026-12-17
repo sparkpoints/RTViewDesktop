@@ -6,9 +6,10 @@ use gpui_kit::{Action, AnyWindowHandle, App, Entity, Menu, MenuItem, actions};
 use crate::app::{
     CancelTasks, Chinese, ClosePatient, Desktop, DoseAxial, DoseHorizontal, DoseThreeView,
     DoseVertical, English, FitAll, FitSelected, Import, Quit, Reset, ResetLayout, RestoreLayout,
-    RevealModuleDvh, RevealModuleIsodose, RevealModulePlan, RevealModuleSpatial, RevealModuleWash,
-    RevealModuleWindow, ToggleInspector, ToggleSidebar, View2D, View2DRow, View2DSingle, View3D,
-    ViewDoseDvh, ViewDvh, WorkspaceDose, WorkspaceSfrt, WorkspaceStructures, WorkspaceThreeD,
+    RevealModuleDvh, RevealModuleIsodose, RevealModulePlan, RevealModuleSfrt, RevealModuleSpatial,
+    RevealModuleWash, RevealModuleWindow, ToggleInspector, ToggleSidebar, View2D, View2DRow,
+    View2DSingle, View3D, ViewDoseDvh, ViewDvh, WorkspaceDose, WorkspaceSfrt, WorkspaceStructures,
+    WorkspaceThreeD,
 };
 use crate::lang::Lang;
 use crate::modules::Module;
@@ -31,7 +32,7 @@ pub struct MenuState {
     pub inspector_open: bool,
     pub restorable: bool,
     /// 模块启用状态，索引与 `Module::ALL` 一致；视图→模块子菜单据此打勾。
-    pub modules: [bool; 6],
+    pub modules: [bool; 7],
 }
 
 impl MenuState {
@@ -230,6 +231,8 @@ fn build_menus(state: MenuState) -> Vec<Menu> {
                     .checked(state.module_enabled(Module::Wash)),
                 MenuItem::action("空间定位", RevealModuleSpatial)
                     .checked(state.module_enabled(Module::Spatial)),
+                MenuItem::action("SFRT", RevealModuleSfrt)
+                    .checked(state.module_enabled(Module::Sfrt)),
             ])),
             MenuItem::separator(),
             MenuItem::action(label("侧栏", "Sidebar"), ToggleSidebar).checked(state.sidebar_open),
@@ -284,7 +287,7 @@ mod tests {
             sidebar_open: true,
             inspector_open: false,
             restorable: false,
-            modules: [true; 6],
+            modules: [true; 7],
         }
     }
 
@@ -434,8 +437,8 @@ mod tests {
 
     #[test]
     fn module_menu_checks_follow_enabled_state() {
-        let mut modules = [false; 6];
-        // ALL[0]=Plan、ALL[5]=Spatial；索引与 Module::ALL 顺序一致。
+        let mut modules = [false; 7];
+        // ALL[0]=Plan、ALL[5]=Spatial、ALL[6]=Sfrt；索引与 Module::ALL 顺序一致。
         modules[0] = true;
         modules[5] = true;
         let menus = build_menus(MenuState { modules, ..state() });
@@ -446,5 +449,13 @@ mod tests {
         assert_action::<RevealModuleDvh>(&modules_menu[3], false, false);
         assert_action::<RevealModuleWash>(&modules_menu[4], false, false);
         assert_action::<RevealModuleSpatial>(&modules_menu[5], true, false);
+        assert_action::<RevealModuleSfrt>(&modules_menu[6], false, false);
+        // 全启用时 SFRT 项打勾。
+        let menus = build_menus(MenuState {
+            modules: [true; 7],
+            ..state()
+        });
+        let modules_menu = submenu(&menus[2].items[2]);
+        assert_action::<RevealModuleSfrt>(&modules_menu[6], true, false);
     }
 }

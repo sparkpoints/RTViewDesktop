@@ -2601,7 +2601,8 @@ fn typed_roi_explorer_flat_search_solo_and_locate_are_identity_safe(cx: &mut Tes
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.within("popup-menu").click(5usize, cx);
+        // 菜单项顺序：显示 3D / 2D Solo / 定位 / 重命名 / 分隔线 / 修改颜色 / 恢复 2D Solo。
+        window.within("popup-menu").click(6usize, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -4450,10 +4451,10 @@ fn prefs_writer_coalesces_rapid_saves_and_writes_latest() {
     assert_eq!(writes[0].workspace.dvh_sort, expected);
 }
 
-/// SFRT 全链路：创建请求 → 后台 lane 10 生成 → SfrtDone 落地 ROI 工作副本，并渲染 SFRT 页签面板。
+/// SFRT 全链路：创建请求 → 后台 lane 10 生成 → SfrtDone 落地 ROI 工作副本，并渲染右栏 SFRT 模块。
 #[gpui_kit::test]
 fn sfrt_create_lands_generated_rois_through_task_pipeline(cx: &mut TestAppContext) {
-    use crate::{tasks::CpuPool, workspace::WorkspaceTab};
+    use crate::tasks::CpuPool;
     use sfrt_core::{ScartMode, SfRtAlgorithm};
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
@@ -4487,14 +4488,24 @@ fn sfrt_create_lands_generated_rois_through_task_pipeline(cx: &mut TestAppContex
             assert!(view.status.contains("SFRT"));
             view.pool.shutdown().recv_blocking().unwrap();
         });
-        // 渲染 SFRT 工作区页签，验证面板构建不 panic。
-        select_workspace(&desktop, WorkspaceTab::Sfrt, window, cx);
+        // SFRT 参数已移入右栏模块：打开检查器与 SFRT 模块，验证渲染不 panic 且控件可见。
+        desktop.update(cx, |view, cx| {
+            view.reveal_module(crate::modules::Module::Sfrt, cx);
+            // 仅展开 SFRT 模块：其余模块会把内容推出检查器视口（visible 要求未被裁剪）。
+            view.module_prefs.open.clear();
+            view.module_prefs.open.insert(crate::modules::Module::Sfrt);
+            // SCART 无 rings/body 仅产生 1 个主轮廓 ROI。
+            assert_eq!(view.sfrt_roi_ids.len(), 1);
+        });
+        window.render_frame(cx);
+        assert!(window.find("sfrt-target").visible());
+        assert!(window.find("sfrt-create").visible());
+        assert!(window.find("sfrt-roi-0-0").visible());
     });
 }
 
 #[gpui_kit::test]
-fn sfrt_panel_keeps_algorithm_dropdown_after_target_roi_switch(cx: &mut TestAppContext) {
-    use crate::workspace::WorkspaceTab;
+fn sfrt_module_keeps_algorithm_dropdown_after_target_roi_switch(cx: &mut TestAppContext) {
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
     cx.update_window(handle, |_, window, cx| {
@@ -4502,9 +4513,13 @@ fn sfrt_panel_keeps_algorithm_dropdown_after_target_roi_switch(cx: &mut TestAppC
             // 模拟在目标 ROI 下拉中选择第二个结构。
             view.sfrt_roi = Some(view.rois[1].id.clone());
             cx.notify();
+            // SFRT 参数已移入右栏模块：打开检查器与 SFRT 模块，仅展开它使控件位于视口内。
+            view.reveal_module(crate::modules::Module::Sfrt, cx);
+            view.module_prefs.open.clear();
+            view.module_prefs.open.insert(crate::modules::Module::Sfrt);
         });
-        select_workspace(&desktop, WorkspaceTab::Sfrt, window, cx);
-        // 回归保护：切换目标 ROI 后面板不再因提前返回而坍缩，目标/算法下拉保持可见。
+        window.render_frame(cx);
+        // 回归保护：切换目标 ROI 后模块不再因提前返回而坍缩，目标/算法下拉保持可见。
         assert!(window.find("sfrt-algorithm").visible());
         assert!(window.find("sfrt-target").visible());
         desktop.update(cx, |view, _| {
@@ -4512,6 +4527,44 @@ fn sfrt_panel_keeps_algorithm_dropdown_after_target_roi_switch(cx: &mut TestAppC
                 view.sfrt_target().map(|roi| roi.id.clone()),
                 Some(view.rois[1].id.clone())
             );
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn roi_rename_updates_session_and_list(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup(cx);
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, window, cx| {
+        let id = desktop.read(cx).rois[0].id.clone();
+        desktop.update(cx, |view, cx| {
+            // 进入重命名：行内渲染输入框与确认/取消按钮。
+            view.roi_renaming = Some(id.clone());
+            view.roi_rename_input
+                .update(cx, |input, cx| input.set_value("GTV_new", window, cx));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("roi-rename-commit").is_some());
+        assert!(window.try_find("roi-rename-cancel").is_some());
+        desktop.update(cx, |view, cx| {
+            view.commit_roi_rename(cx);
+            assert!(view.roi_renaming.is_none());
+            assert_eq!(view.rois[0].name, "GTV_new");
+            assert!(
+                view.data
+                    .as_ref()
+                    .unwrap()
+                    .roi(&id)
+                    .is_some_and(|roi| roi.name == "GTV_new")
+            );
+            // 空名称拒绝重命名，原名保持不变。
+            view.roi_renaming = Some(id.clone());
+            view.roi_rename_input
+                .update(cx, |input, cx| input.set_value("   ", window, cx));
+            view.commit_roi_rename(cx);
+            assert_eq!(view.rois[0].name, "GTV_new");
+            assert!(view.roi_renaming.is_none());
         });
     });
 }

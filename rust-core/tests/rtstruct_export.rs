@@ -95,3 +95,41 @@ fn export_structure_set_persists_roi_edits() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rename_roi_persists_after_export() {
+    let dir = std::env::temp_dir().join(format!(
+        "rtview-rename-roi-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    for z in 0..6u16 {
+        write_ct(&dir, &format!("ct-{z}.dcm"), &format!("demo.sop.{z}"), z);
+    }
+
+    let mut session = StudySession::demo();
+    // 重命名 ROI 0 → 导出结构集 → 回读；名称更新持久化，编号/坐标不变。
+    let before = session.snapshot();
+    let original = &before.rois[0];
+    session.rename_roi(0, "GTV_renamed".into()).unwrap();
+    let path = dir.join("struct_rtview.dcm");
+    session.export_structure_set(&path).unwrap();
+
+    let reloaded = StudySession::load(dir.to_str().unwrap())
+        .unwrap()
+        .snapshot();
+    assert_eq!(reloaded.rois.len(), before.rois.len());
+    let renamed = &reloaded.rois[0];
+    assert_eq!(renamed.name, "GTV_renamed");
+    assert_eq!(renamed.number, original.number);
+    assert_eq!(renamed.contours.len(), original.contours.len());
+    assert_eq!(renamed.contours[0].points, original.contours[0].points);
+    // 越界索引拒绝重命名。
+    assert!(session.rename_roi(before.rois.len(), "x".into()).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

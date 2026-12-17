@@ -59,8 +59,8 @@ const AXES: [usize; 3] = [2, 1, 0];
 /// DVH 曲线流渲染通知的最大频率：批量计算期间按 100ms 节流，避免逐曲线全量重算绘图。
 const CURVE_NOTIFY_INTERVAL: Duration = Duration::from_millis(100);
 
-/// SFRT 参数输入默认值：Lattice R/D、SCART 数值、Tomo 半径/层间距/厚度/margin/体积比。
-const SFRT_INPUT_DEFAULTS: [&str; 8] = ["5", "7.5", "3", "5", "2.5", "1", "2", "0.05"];
+/// SFRT 参数输入默认值：Lattice R/D、SCART 数值、Tomo 半径/层间距/厚度/margin/体积比、环距离。
+const SFRT_INPUT_DEFAULTS: [&str; 9] = ["5", "7.5", "3", "5", "2.5", "1", "2", "0.05", "2,4"];
 
 /// SFRT 新生成 ROI 的调色板（按生成顺序循环取色）。
 const SFRT_COLORS: [[u8; 3]; 6] = [
@@ -140,6 +140,7 @@ actions!(
         RevealModuleDvh,
         RevealModuleWash,
         RevealModuleSpatial,
+        RevealModuleSfrt,
         TreeUp,
         TreeDown,
         TreeLeft,
@@ -762,13 +763,15 @@ pub struct Desktop {
     objects: Vec<RtObjectInfo>,
     selection: RtSelection,
     rois: Vec<RoiView>,
-    /// SFRT 面板：目标 ROI（None 时跟随树选择/首个 ROI）、算法、body/rings 开关与生成中标记。
+    /// SFRT 模块：目标 ROI（None 时跟随树选择/首个 ROI）、算法、body/rings 开关与生成中标记。
     sfrt_roi: Option<RoiId>,
     sfrt_algorithm: SfRtAlgorithm,
     sfrt_body: bool,
     sfrt_rings: bool,
     sfrt_generating: bool,
-    sfrt_inputs: [Entity<InputState>; 8],
+    /// 本会话 SFRT 生成的 ROI id（按生成顺序；模块末尾结果列表展示，删除后清理）。
+    sfrt_roi_ids: Vec<RoiId>,
+    sfrt_inputs: [Entity<InputState>; 9],
     doses: IsodoseLevels,
     dose_inputs: [Entity<InputState>; 7],
     dose_display_key: Option<(bool, u32, [u32; 7])>,
@@ -824,6 +827,9 @@ pub struct Desktop {
     /// 数据树容器焦点句柄；`rtview-tree` 键上下文由此激活。
     tree_handle: FocusHandle,
     roi_search: Entity<InputState>,
+    /// 正在重命名的 ROI（左栏行内编辑）；None 表示无重命名进行中。
+    roi_renaming: Option<RoiId>,
+    roi_rename_input: Entity<InputState>,
     spatial_focus: Option<SpatialFocus>,
     spatial_error: Option<&'static str>,
     cursor_patient: Option<[f64; 3]>,
@@ -1236,6 +1242,9 @@ impl Desktop {
         self.tree_model.invalidate();
         self.tree_focus = None;
         self.rois.clear();
+        self.sfrt_roi_ids.clear();
+        self.sfrt_roi = None;
+        self.roi_renaming = None;
         self.color_subscriptions.clear();
         self.meshes.clear();
         self.mesh_bounds.clear();
@@ -1282,6 +1291,7 @@ impl Desktop {
         let width_input = cx.new(|cx| InputState::new(window, cx).default_value("350"));
         let step_input = cx.new(|cx| InputState::new(window, cx).default_value("0.01"));
         let roi_search = cx.new(|cx| InputState::new(window, cx).default_value(""));
+        let roi_rename_input = cx.new(|cx| InputState::new(window, cx).default_value(""));
         let doses = IsodoseLevels::default();
         let dose_inputs = std::array::from_fn(|i| {
             cx.new(|cx| {
@@ -1408,6 +1418,7 @@ impl Desktop {
             sfrt_body: true,
             sfrt_rings: false,
             sfrt_generating: false,
+            sfrt_roi_ids: Vec::new(),
             sfrt_inputs,
             doses,
             dose_inputs,
@@ -1463,6 +1474,8 @@ impl Desktop {
             tree_focus: None,
             tree_handle,
             roi_search,
+            roi_renaming: None,
+            roi_rename_input,
             spatial_focus: None,
             spatial_error: None,
             cursor_patient: None,
@@ -2466,6 +2479,9 @@ impl Desktop {
                 }
             })
             .collect();
+        // 切换患者后旧 SFRT 生成记录失效，仅保留仍存在的 ROI。
+        self.sfrt_roi_ids
+            .retain(|id| self.rois.iter().any(|roi| &roi.id == id));
         let same_image = self
             .data
             .as_ref()
@@ -3854,30 +3870,15 @@ impl Desktop {
             .into_any_element()
     }
 
-    /// SFRT 轮廓生成面板：目标 ROI、算法与参数、生成与导出；
-    /// 结果追加到会话 ROI 工作副本（仅内存），可经「导出结构集」写回 RTSTRUCT。
-    fn sfrt_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// SFRT 模块区段：目标 ROI、算法与参数、生成与导出；结果追加到
+    /// 会话 ROI 工作副本（仅内存），可经「导出结构集」写回 RTSTRUCT；
+    /// 本会话生成的 ROI 列于模块末尾。
+    fn sfrt_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let labels = self.s();
         let interactive = self.sfrt_interactive();
-        let mut view = div()
-            .id("sfrt-panel")
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .overflow_y_scroll()
-            .bg(rgb(0x080b10))
-            .child(
-                div()
-                    .text_lg()
-                    .text_color(rgb(0x9faebe))
-                    .child(labels.text("SFRT 轮廓生成")),
-            );
-        // 数据未就绪时保留完整面板结构，仅禁用控件并在提示区说明原因（避免面板坍缩）。
-        // 顶栏：目标 ROI 与算法下拉（换行排布）。
+        let mut view = div().id("sfrt-panel").flex().flex_col().gap_2();
+        // 数据未就绪时保留完整模块结构，仅禁用控件并在提示区说明原因（避免坍缩）。
+        // 目标 ROI 与算法下拉（各占一行，全宽）。
         let owner = cx.entity().downgrade();
         let target = self.sfrt_target();
         let target_id = target.map(|roi| roi.id.clone());
@@ -3892,108 +3893,101 @@ impl Desktop {
             .collect();
         let algo_owner = cx.entity().downgrade();
         let current_algo = self.sfrt_algorithm_label();
-        view = view.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_x_4()
-                .gap_y_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_sm().child(labels.text("目标 ROI")))
-                        .child(
-                            button("sfrt-target", format!("{target_label} ▾"), false)
-                                .w(px(200.))
-                                .min_w_0()
-                                .truncate()
-                                .disabled(!interactive)
-                                .tooltip(labels.text("选择生成目标 ROI"))
-                                .dropdown_menu(move |menu, _, _| {
-                                    let mut menu = menu;
-                                    for (id, label) in &choices {
-                                        let owner = owner.clone();
-                                        let id = id.clone();
-                                        let checked = target_id.as_ref() == Some(&id);
-                                        menu = menu.item(
-                                            PopupMenuItem::new(label.clone())
-                                                .checked(checked)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = owner.update(cx, |this, cx| {
-                                                        this.sfrt_roi = Some(id.clone());
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        );
-                                    }
-                                    menu
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_sm().child(labels.text("算法")))
-                        .child(
-                            button("sfrt-algorithm", format!("{current_algo} ▾"), false)
-                                .w(px(150.))
-                                .min_w_0()
-                                .truncate()
-                                .disabled(!interactive)
-                                .tooltip(
-                                    labels.text("选择生成算法；CVT3D / NACVT / SFRTO 为第二批规划"),
-                                )
-                                .dropdown_menu(move |menu, _, _| {
-                                    let mut menu = menu;
-                                    for (index, label, enabled) in [
-                                        (0, "SCP", true),
-                                        (1, "AC", true),
-                                        (2, "HCP", true),
-                                        (3, "CVT3D", false),
-                                        (4, "NACVT", false),
-                                        (5, "SFRTO", false),
-                                        (6, "SCART", true),
-                                        (7, "SFRTtomo", true),
-                                    ] {
-                                        let algo_owner = algo_owner.clone();
-                                        let checked = enabled && current_algo == label;
-                                        menu = menu.item(
-                                            PopupMenuItem::new(label)
-                                                .checked(checked)
-                                                .disabled(!enabled)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = algo_owner.update(cx, |this, cx| {
-                                                        this.sfrt_algorithm = match index {
-                                                            0 => sfrt_lattice(LatticePattern::Scp),
-                                                            1 => sfrt_lattice(LatticePattern::Ac),
-                                                            2 => sfrt_lattice(LatticePattern::Hcp),
-                                                            6 => SfRtAlgorithm::Scart {
-                                                                mode: ScartMode::Margin { mm: 3.0 },
-                                                                shell: false,
-                                                            },
-                                                            _ => SfRtAlgorithm::TomoDisk {
-                                                                radius: 5.0,
-                                                                spacing_z: 2.5,
-                                                                thickness: 1.0,
-                                                                margin: 2.0,
-                                                                target_ratio: Some(0.05),
-                                                            },
-                                                        };
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        );
-                                    }
-                                    menu
-                                }),
-                        ),
-                ),
-        );
+        view = view
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().child(labels.text("目标 ROI")))
+                    .child(
+                        button("sfrt-target", format!("{target_label} ▾"), false)
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .disabled(!interactive)
+                            .tooltip(labels.text("选择生成目标 ROI"))
+                            .dropdown_menu(move |menu, _, _| {
+                                let mut menu = menu;
+                                for (id, label) in &choices {
+                                    let owner = owner.clone();
+                                    let id = id.clone();
+                                    let checked = target_id.as_ref() == Some(&id);
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label.clone())
+                                            .checked(checked)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = owner.update(cx, |this, cx| {
+                                                    this.sfrt_roi = Some(id.clone());
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().child(labels.text("算法")))
+                    .child(
+                        button("sfrt-algorithm", format!("{current_algo} ▾"), false)
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .disabled(!interactive)
+                            .tooltip(
+                                labels.text("选择生成算法；CVT3D / NACVT / SFRTO 为第二批规划"),
+                            )
+                            .dropdown_menu(move |menu, _, _| {
+                                let mut menu = menu;
+                                for (index, label, enabled) in [
+                                    (0, "SCP", true),
+                                    (1, "AC", true),
+                                    (2, "HCP", true),
+                                    (3, "CVT3D", false),
+                                    (4, "NACVT", false),
+                                    (5, "SFRTO", false),
+                                    (6, "SCART", true),
+                                    (7, "SFRTtomo", true),
+                                ] {
+                                    let algo_owner = algo_owner.clone();
+                                    let checked = enabled && current_algo == label;
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label)
+                                            .checked(checked)
+                                            .disabled(!enabled)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = algo_owner.update(cx, |this, cx| {
+                                                    this.sfrt_algorithm = match index {
+                                                        0 => sfrt_lattice(LatticePattern::Scp),
+                                                        1 => sfrt_lattice(LatticePattern::Ac),
+                                                        2 => sfrt_lattice(LatticePattern::Hcp),
+                                                        6 => SfRtAlgorithm::Scart {
+                                                            mode: ScartMode::Margin { mm: 3.0 },
+                                                            shell: false,
+                                                        },
+                                                        _ => SfRtAlgorithm::TomoDisk {
+                                                            radius: 5.0,
+                                                            spacing_z: 2.5,
+                                                            thickness: 1.0,
+                                                            margin: 2.0,
+                                                            target_ratio: Some(0.05),
+                                                        },
+                                                    };
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
+            );
         // 参数与开关网格（按算法显示对应项，紧凑换行排布）。
         let mut controls = div().flex().flex_wrap().items_center().gap_x_4().gap_y_2();
         match &self.sfrt_algorithm {
@@ -4039,6 +4033,10 @@ impl Desktop {
                             cx.notify();
                         })),
                     );
+                // 环距离（逗号分隔正数，mm）：仅等值环开启时显示。
+                if self.sfrt_rings {
+                    controls = controls.child(self.sfrt_param_cell(8, "环距离", "mm · 逗号分隔"));
+                }
             }
             SfRtAlgorithm::Scart { mode, shell } => {
                 let shell = *shell;
@@ -4136,32 +4134,83 @@ impl Desktop {
                     .child(labels.text(reason)),
             );
         }
-        view.child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    button("sfrt-create", labels.text("生成"), false)
-                        .disabled(!interactive || self.sfrt_generating)
-                        .on_click(cx.listener(|this, _, _, cx| this.create_sfrt(cx))),
-                )
-                .child(
-                    button("sfrt-export", labels.text("导出结构集"), false)
-                        .disabled(!interactive || self.exporting)
-                        .on_click(cx.listener(|this, _, _, cx| this.export_structure_set(cx))),
-                ),
-        )
-        .child(
-            hint.child(
+        view = view
+            .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(0x6b7a8a))
-                    .child(labels.text(
-                        "生成结果仅追加到当前 ROI 工作副本（内存，不落盘）；「导出结构集」写回 RTSTRUCT。CVT3D / NACVT / SFRTO 为第二批规划算法。",
-                    )),
-            ),
-        )
-        .into_any_element()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button("sfrt-create", labels.text("生成"), false)
+                            .disabled(!interactive || self.sfrt_generating)
+                            .on_click(cx.listener(|this, _, _, cx| this.create_sfrt(cx))),
+                    )
+                    .child(
+                        button("sfrt-export", labels.text("导出结构集"), false)
+                            .disabled(!interactive || self.exporting)
+                            .on_click(cx.listener(|this, _, _, cx| this.export_structure_set(cx))),
+                    ),
+            )
+            .child(
+                hint.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x6b7a8a))
+                        .child(labels.text(
+                            "生成结果仅追加到当前 ROI 工作副本（内存，不落盘）；「导出结构集」写回 RTSTRUCT。CVT3D / NACVT / SFRTO 为第二批规划算法。",
+                        )),
+                ),
+            );
+        // SFRT 生成结果：本会话生成的 ROI（可见性勾选 + 名称 + 色块），置于模块末尾。
+        let generated: Vec<&RoiView> = self
+            .sfrt_roi_ids
+            .iter()
+            .filter_map(|id| self.rois.iter().find(|roi| &roi.id == id))
+            .collect();
+        if !generated.is_empty() {
+            view = view.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0x9faebe))
+                            .child(labels.text("生成结果")),
+                    )
+                    .child(div().flex_1().border_t_1().border_color(rgb(0x303b4b))),
+            );
+            for (i, roi) in generated.into_iter().enumerate() {
+                let [r, g, b] = roi.color;
+                view =
+                    view.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(self.roi_checkbox(
+                                format!("sfrt-roi-{i}-0"),
+                                "",
+                                RoiToggle::One(roi.id.clone()),
+                                Some(roi),
+                                0,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(SharedString::from(roi.name.clone())),
+                            )
+                            .child(div().w(px(8.)).h(px(8.)).rounded_full().flex_shrink_0().bg(
+                                rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)),
+                            )),
+                    );
+            }
+        }
+        view.into_any_element()
     }
 
     /// SFRT 面板是否可交互：已加载会话、非加载中且存在 ROI 结构。
@@ -4301,6 +4350,30 @@ impl Desktop {
         }
     }
 
+    /// 解析环距离输入：逗号分隔正数（mm）；空输入回退默认 2/4 mm，非法项拒绝生成。
+    fn sfrt_ring_distances(&mut self, cx: &mut Context<Self>) -> Option<Vec<f64>> {
+        let text = self.sfrt_inputs[8].read(cx).value().to_string();
+        let parts: Vec<&str> = text
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Some(vec![2.0, 4.0]);
+        }
+        let mut distances = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part.parse::<f64>() {
+                Ok(value) if value.is_finite() && value > 0. => distances.push(value),
+                _ => {
+                    self.status = "环距离必须是逗号分隔的正数（如 2,4）".into();
+                    return None;
+                }
+            }
+        }
+        Some(distances)
+    }
+
     /// SFRT 生成：由目标 ROI 与参数构建请求，提交后台 lane 10。
     fn create_sfrt(&mut self, cx: &mut Context<Self>) {
         if self.loading || self.sfrt_generating {
@@ -4337,6 +4410,20 @@ impl Desktop {
             cx.notify();
             return;
         };
+        let rings = if self.sfrt_rings {
+            match self.sfrt_ring_distances(cx) {
+                Some(distances) => Some(RingsConfig {
+                    prefix: "ring".into(),
+                    distances,
+                }),
+                None => {
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         // CT 层 z 位置（患者坐标）：第 i 层位于 origin + i·dz·slice_dir。
         let slice_dir = (
             data.row_dir.1 * data.col_dir.2 - data.row_dir.2 * data.col_dir.1,
@@ -4349,10 +4436,7 @@ impl Desktop {
         let request = SfRtRequest {
             roi: RoiInput::from_dicom(&dicom_roi),
             algorithm,
-            rings: self.sfrt_rings.then(|| RingsConfig {
-                prefix: "ring".into(),
-                distances: vec![2.0, 4.0],
-            }),
+            rings,
             body: self.sfrt_body,
             ct_z,
         };
@@ -4434,6 +4518,17 @@ impl Desktop {
                 }
             })
             .collect();
+        // 记录本批生成 ROI 的 id（快照尾部，按生成顺序），供 SFRT 模块结果列表展示。
+        for roi in snapshot
+            .rois
+            .iter()
+            .skip(snapshot.rois.len().saturating_sub(count))
+        {
+            let id = snapshot.roi_id(roi);
+            if !self.sfrt_roi_ids.contains(&id) {
+                self.sfrt_roi_ids.push(id);
+            }
+        }
         let struct_uid = snapshot.struct_uid.clone();
         for object in &mut self.objects {
             if object.modality == "RTSTRUCT" && object.uid == struct_uid {
@@ -5682,6 +5777,7 @@ impl Desktop {
                 Module::Dvh => self.dvh_section(cx),
                 Module::Wash => self.wash_section(cx),
                 Module::Spatial => self.spatial_section(cx),
+                Module::Sfrt => self.sfrt_section(cx),
             };
             section = section.child(div().px_2().pb_2().child(body));
         }
@@ -7057,6 +7153,9 @@ impl Desktop {
                 }
             })
             .collect();
+        // 清理已删除 ROI 的 id，避免 SFRT 模块结果列表悬空引用。
+        self.sfrt_roi_ids
+            .retain(|id| self.rois.iter().any(|roi| &roi.id == id));
         let struct_uid = snapshot.struct_uid.clone();
         for object in &mut self.objects {
             if object.modality == "RTSTRUCT" && object.uid == struct_uid {
@@ -7089,6 +7188,46 @@ impl Desktop {
         self.request_slices();
         self.request_projection();
         cx.notify();
+    }
+
+    /// 提交行内重命名：校验名称 → session.rename_roi → 重建 ROI 列表；空名称或目标缺失时拒绝。
+    fn commit_roi_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.roi_renaming.take() else {
+            return;
+        };
+        let name = self.roi_rename_input.read(cx).value().to_string();
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            self.status = "ROI 名称不能为空".into();
+            cx.notify();
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.status = "无研究会话".into();
+            cx.notify();
+            return;
+        };
+        let Some(data) = self.data.clone() else {
+            self.status = "未加载研究".into();
+            cx.notify();
+            return;
+        };
+        let Some(index) = data.rois.iter().position(|roi| data.roi_id(roi) == id) else {
+            self.status = "目标 ROI 不存在".into();
+            cx.notify();
+            return;
+        };
+        let outcome = {
+            let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+            guard.rename_roi(index, name)
+        };
+        match outcome {
+            Ok(snapshot) => self.apply_roi_edit(snapshot, Some(id), cx),
+            Err(error) => {
+                self.status = Message::new("重命名失败", format!("Rename failed: {error}"));
+                cx.notify();
+            }
+        }
     }
 
     fn roi_checkbox(
@@ -7264,9 +7403,40 @@ impl Desktop {
                         cx,
                     )),
             );
-            let cells = cells
-                .child(
-                    div().flex_1().min_w_0().child(
+            // 重命名中：行内输入框 + 确认/取消按钮；否则为普通选择按钮。
+            let renaming = self.roi_renaming.as_ref() == Some(&roi.id);
+            let name_cell: AnyElement = if renaming {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.roi_rename_input).small()),
+                    )
+                    .child(
+                        button("roi-rename-commit", "✓", false)
+                            .tooltip(self.s().text("确认重命名"))
+                            .on_click(cx.listener(|this, _, _, cx| this.commit_roi_rename(cx))),
+                    )
+                    .child(
+                        button("roi-rename-cancel", "✕", false)
+                            .tooltip(self.s().text("取消重命名"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.roi_renaming = None;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
                         button(format!("roi-select-{i}"), labels[&roi.id].clone(), selected)
                             .w_full()
                             .min_w_0()
@@ -7275,18 +7445,19 @@ impl Desktop {
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.select_roi(id.clone(), cx)),
                             ),
-                    ),
-                )
-                .child(
-                    div()
-                        .w(px(8.))
-                        .h(px(8.))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(rgb((u32::from(r) << 16)
-                            | (u32::from(g) << 8)
-                            | u32::from(b))),
-                );
+                    )
+                    .into_any_element()
+            };
+            let cells = cells.child(name_cell).child(
+                div()
+                    .w(px(8.))
+                    .h(px(8.))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(rgb((u32::from(r) << 16)
+                        | (u32::from(g) << 8)
+                        | u32::from(b))),
+            );
             let mut row = div()
                 .id(ElementId::Name(format!("roi-row-{i}").into()))
                 .flex()
@@ -7302,6 +7473,7 @@ impl Desktop {
             let label = self.s().text("显示 3D");
             let solo_label = self.s().format("solo", &["2D".into()]);
             let locate_label = self.s().text("定位");
+            let rename_label = self.s().text("重命名");
             let color_label = self.s().text("修改颜色");
             let restore_label = self.s().text("恢复 2D Solo");
             let has_solo = self.roi_explorer.has_solo(0);
@@ -7338,6 +7510,29 @@ impl Desktop {
                         .on_click(move |_, _, cx| {
                             let _ =
                                 view.update(cx, |this, cx| this.locate_selected_roi(&target, cx));
+                        }),
+                );
+                let target = id.clone();
+                let view = owner.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(rename_label)
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                if this.loading {
+                                    return;
+                                }
+                                let Some(roi) = this.rois.iter().find(|roi| roi.id == target)
+                                else {
+                                    return;
+                                };
+                                let name = roi.name.clone();
+                                this.roi_renaming = Some(target.clone());
+                                this.roi_rename_input.update(cx, |input, cx| {
+                                    input.set_value(name.as_str(), window, cx)
+                                });
+                                cx.notify();
+                            });
                         }),
                 );
                 if let Some(picker) = picker.clone() {
@@ -7628,9 +7823,8 @@ impl Render for Desktop {
         }
         tabs = tabs.child(toolbar_row);
         let mut body = div().flex().flex_col().flex_1().min_w_0().min_h_0();
-        if self.workspace.tab == WorkspaceTab::Sfrt {
-            body = body.child(self.sfrt_panel(cx));
-        } else if let Some(viewer) = self.workspace.maximized {
+        // SFRT 页签与 2D 页签同样渲染影像布局（参数/生成已移入右栏 SFRT 模块）。
+        if let Some(viewer) = self.workspace.maximized {
             body = body.child(match viewer {
                 FocusedViewer::Image(axis) => self.image_view(axis, cx),
                 FocusedViewer::Wireframe => self.wire_view(cx),
@@ -7865,6 +8059,9 @@ impl Render for Desktop {
             }))
             .on_action(cx.listener(|this, _: &RevealModuleSpatial, _, cx| {
                 this.toggle_module_from_menu(Module::Spatial, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RevealModuleSfrt, _, cx| {
+                this.toggle_module_from_menu(Module::Sfrt, cx)
             }))
             .on_action(cx.listener(|this, _: &TreeUp, _, cx| {
                 this.apply_tree_event(TreeEvent::Move(TreeDirection::Up), cx)

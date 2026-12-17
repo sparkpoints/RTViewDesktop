@@ -196,6 +196,16 @@ impl StudySession {
         self.commit_roi_edit(rois)
     }
 
+    /// P5：重命名指定 ROI；仅修改内存工作副本，不写盘。
+    pub fn rename_roi(&mut self, index: usize, name: String) -> Result<Arc<DicomData>, CoreError> {
+        if index >= self.data.rois.len() {
+            return Err(CoreError::Load("ROI 索引不存在。".into()));
+        }
+        let mut rois: Vec<DicomRoi> = (*self.data.rois).clone();
+        rois[index].name = name;
+        self.commit_roi_edit(rois)
+    }
+
     /// P5：从当前结构删除指定 ROI；仅修改内存工作副本，不写盘。
     pub fn delete_roi(&mut self, index: usize) -> Result<Arc<DicomData>, CoreError> {
         if index >= self.data.rois.len() {
