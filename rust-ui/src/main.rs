@@ -5,11 +5,10 @@ mod cli;
 use gpui_kit::*;
 use rtview_desktop::{
     app::{
-        ClosePatient, Desktop, Import, Quit, Reset, RevealModuleDvh, RevealModuleExport,
-        RevealModuleIsodose, RevealModulePlan, RevealModuleSpatial, RevealModuleStructures,
-        RevealModuleWash, RevealModuleWindow, ToggleInspector, ToggleSidebar, TreeClear, TreeDown,
-        TreeLeft, TreeRight, TreeSelect, TreeUp, View2D, View2DSingle, View3D, ViewDoseDvh,
-        ViewDvh,
+        ClosePatient, Desktop, Import, Quit, Reset, RevealModuleDvh, RevealModuleIsodose,
+        RevealModulePlan, RevealModuleSpatial, RevealModuleWash, RevealModuleWindow,
+        ToggleInspector, ToggleSidebar, TreeClear, TreeDown, TreeLeft, TreeRight, TreeSelect,
+        TreeUp, View2D, View2DSingle, View3D, ViewDoseDvh, ViewDvh,
     },
     menus, settings,
 };
@@ -77,13 +76,11 @@ fn main() {
                 KeyBinding::new("cmd-4", View2DSingle, None),
                 KeyBinding::new("cmd-5", ViewDoseDvh, None),
                 KeyBinding::new("cmd-shift-1", RevealModulePlan, None),
-                KeyBinding::new("cmd-shift-2", RevealModuleStructures, None),
-                KeyBinding::new("cmd-shift-3", RevealModuleIsodose, None),
-                KeyBinding::new("cmd-shift-4", RevealModuleWindow, None),
-                KeyBinding::new("cmd-shift-5", RevealModuleDvh, None),
-                KeyBinding::new("cmd-shift-6", RevealModuleWash, None),
-                KeyBinding::new("cmd-shift-7", RevealModuleExport, None),
-                KeyBinding::new("cmd-shift-8", RevealModuleSpatial, None),
+                KeyBinding::new("cmd-shift-2", RevealModuleIsodose, None),
+                KeyBinding::new("cmd-shift-3", RevealModuleWindow, None),
+                KeyBinding::new("cmd-shift-4", RevealModuleDvh, None),
+                KeyBinding::new("cmd-shift-5", RevealModuleWash, None),
+                KeyBinding::new("cmd-shift-6", RevealModuleSpatial, None),
                 // 树键盘导航：仅当树容器聚焦（rtview-tree 上下文）时生效，不与输入框冲突。
                 KeyBinding::new("up", TreeUp, Some("rtview-tree")),
                 KeyBinding::new("down", TreeDown, Some("rtview-tree")),

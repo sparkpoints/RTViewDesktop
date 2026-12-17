@@ -7,8 +7,8 @@ use crate::{
     lang::{Lang, Message, Strings, strings},
     modules::{Module, ModulePrefs},
     plot::{self, PlotBounds, PlotSettings},
-    roi_explorer::{RoiExplorer, RoiGroup, VisibilityState},
-    spatial::{PatientGeometry, SpatialFocus, locate_roi, roi_bounds},
+    roi_explorer::{RoiExplorer, VisibilityState},
+    spatial::{PatientGeometry, SpatialFocus, locate_roi},
     tasks::{CpuPool, RequestTicket, RequestTracker},
     trace::{Outcome, RequestTrace, Stage, TraceRecorder},
     view_math::{self, ViewTransform},
@@ -56,7 +56,7 @@ const AXES: [usize; 3] = [2, 1, 0];
 /// DVH 曲线流渲染通知的最大频率：批量计算期间按 100ms 节流，避免逐曲线全量重算绘图。
 const CURVE_NOTIFY_INTERVAL: Duration = Duration::from_millis(100);
 
-/// 树当前选中目标的类型；右侧「计划信息」面板据此动态显示关键内容。
+/// 树当前选中目标的类型；右侧「信息」面板据此动态显示关键内容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SelectedTreeTarget {
     None,
@@ -107,12 +107,10 @@ actions!(
         Chinese,
         English,
         RevealModulePlan,
-        RevealModuleStructures,
         RevealModuleIsodose,
         RevealModuleWindow,
         RevealModuleDvh,
         RevealModuleWash,
-        RevealModuleExport,
         RevealModuleSpatial,
         TreeUp,
         TreeDown,
@@ -995,8 +993,7 @@ impl Desktop {
     /// 模块联动关注集：展开的模块声明的当前焦点 ROI，视图据此加粗轮廓。
     fn focused_rois(&self) -> Vec<RoiId> {
         let mut focused = HashSet::new();
-        if self.module_prefs.focus_source(Module::Structures)
-            || self.module_prefs.focus_source(Module::Dvh)
+        if self.module_prefs.focus_source(Module::Dvh)
             || self.module_prefs.focus_source(Module::Spatial)
         {
             if let Some(id) = &self.selected_roi {
@@ -3637,13 +3634,21 @@ impl Desktop {
 
     fn image_view(&self, axis: usize, cx: &mut Context<Self>) -> AnyElement {
         let labels = self.s();
-        let status = self.slice_status[axis];
-        let slice_label = match status {
-            SliceStatus::Idle => labels.text("空闲"),
-            SliceStatus::Pending => labels.text("更新中"),
-            SliceStatus::Ready => labels.text("已显示"),
-            SliceStatus::Failed => labels.text("失败"),
-            SliceStatus::Cancelled => labels.text("已取消"),
+        // 标题显示十字线患者坐标（cm）；几何不可用时仅显示平面名。
+        let title = match self
+            .data
+            .as_ref()
+            .and_then(|data| PatientGeometry::from_data(data).ok())
+            .and_then(|geo| geo.voxel_to_patient(self.voxel))
+        {
+            Some(patient) => format!(
+                "{} · x:{:.1} y:{:.1} z:{:.1} cm",
+                labels.axes()[axis],
+                patient[0] / 10.,
+                patient[1] / 10.,
+                patient[2] / 10.
+            ),
+            None => labels.axes()[axis].to_string(),
         };
         div()
             .id(("image-view", axis))
@@ -3667,7 +3672,7 @@ impl Desktop {
                     .gap_3()
                     .child(self.viewer_title(
                         ("image-title", axis),
-                        format!("{} · {}", labels.axes()[axis], slice_label),
+                        title,
                         FocusedViewer::Image(axis),
                         cx,
                     ))
@@ -4193,16 +4198,27 @@ impl Desktop {
             .bg(rgb(0x252d39))
             .child(label.into())
             .child(
-                button(
-                    max_id,
-                    self.s().text(if maximized { "还原" } else { "最大化" }),
-                    maximized,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.toggle_maximized(viewer);
-                    this.tracker = None;
-                    cx.notify();
-                })),
+                // 包装层拦截 mouse-down 冒泡：双击最大化按钮只触发按钮点击，
+                // 不与标题双击处理器叠加为双重 toggle。
+                div()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_: &mut Desktop, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        button(
+                            max_id,
+                            self.s().text(if maximized { "还原" } else { "最大化" }),
+                            maximized,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.toggle_maximized(viewer);
+                            this.tracker = None;
+                            cx.notify();
+                        })),
+                    ),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -4988,12 +5004,10 @@ impl Desktop {
         if open {
             let body = match module {
                 Module::Plan => self.plan_section(cx),
-                Module::Structures => self.structures_section(cx),
                 Module::Isodose => self.isodose_section(cx),
                 Module::Window => self.window_section(cx),
                 Module::Dvh => self.dvh_section(cx),
                 Module::Wash => self.wash_section(cx),
-                Module::Export => self.export_section(cx),
                 Module::Spatial => self.spatial_section(cx),
             };
             section = section.child(div().px_2().pb_2().child(body));
@@ -5001,7 +5015,7 @@ impl Desktop {
         section.into_any_element()
     }
 
-    /// 当前树选择对应的目标类型；供「计划信息」面板动态分发。
+    /// 当前树选择对应的目标类型；供「信息」面板动态分发。
     fn selected_tree_target(&self) -> SelectedTreeTarget {
         let Some(key) = self.tree_focus.as_deref() else {
             return SelectedTreeTarget::None;
@@ -5020,7 +5034,7 @@ impl Desktop {
         SelectedTreeTarget::None
     }
 
-    /// 「计划信息」面板：依树选择动态显示关键内容（影像/结构/剂量/计划），
+    /// 「信息」面板：依树选择动态显示关键内容（影像/结构/剂量/计划），
     /// 未选中对象时回退到计划名 + 剂量概要。
     fn plan_section(&self, _cx: &mut Context<Self>) -> AnyElement {
         let mut view = div().flex().flex_col().gap_1();
@@ -5088,76 +5102,6 @@ impl Desktop {
                     view = view.child(self.s().text("暂无影像数据，请先导入研究。"));
                 }
             }
-        }
-        view.into_any_element()
-    }
-
-    fn structures_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut view = div().flex().flex_col().gap_1();
-        let selected = self
-            .selected_roi
-            .as_ref()
-            .and_then(|id| self.data.as_ref().and_then(|data| data.roi(id)));
-        if let Some(roi) = selected {
-            let id = self.data.as_ref().unwrap().roi_id(roi);
-            view = view
-                .child(self.s().format(
-                    "selected_roi",
-                    &[format!("{}", roi.name), format!("{}", roi.number)],
-                ))
-                .child(
-                    self.s()
-                        .format("contours", &[format!("{}", roi.contours.len())]),
-                );
-            if let Some(roi_view) = self.rois.iter().find(|r| r.id == id) {
-                view = view.child(self.s().format(
-                    "roi_style",
-                    &[
-                        format!("{:?}", roi_view.color),
-                        format!("{:?}", roi_view.visible),
-                    ],
-                ));
-            }
-            let mut groups = div().flex().flex_wrap().gap_1();
-            for group in RoiGroup::ALL {
-                let id = id.clone();
-                groups = groups.child(
-                    button(
-                        format!("roi-assign-{}", group.key()),
-                        self.s().text(group.label()),
-                        self.roi_explorer.group(&id) == group,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.rois.iter().any(|r| r.id == id) {
-                            this.roi_explorer.assign(id.clone(), group);
-                        }
-                        cx.notify();
-                    })),
-                );
-            }
-            view = view.child(groups);
-            if let Some((min, max)) = roi_bounds(roi) {
-                view = view.child(self.s().format(
-                    "roi_bounds",
-                    &[format!("{:.2?}", min), format!("{:.2?}", max)],
-                ));
-            }
-            if let Some(index) = self.curves.iter().position(|curve| curve.id == id) {
-                if let Some(stats) = self.curve_stats(index) {
-                    view = view.child(self.s().format(
-                        "dvh_summary",
-                        &[
-                            format!("{:?}", stats.volume),
-                            format!("{:?}", self.curves[index].coverage.sampled_fraction()),
-                        ],
-                    ));
-                }
-            }
-        } else {
-            view = view.child(
-                self.s()
-                    .text("未选择 ROI，可在 ROI 列表、3D 或 DVH 中选取。"),
-            );
         }
         view.into_any_element()
     }
@@ -5418,27 +5362,6 @@ impl Desktop {
         wash.into_any_element()
     }
 
-    fn export_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div().text_xs().text_color(rgb(0x9faebe)).child(
-                    self.s()
-                        .text("导出已计算且显示开启的曲线（CSV + 元数据）。"),
-                ),
-            )
-            .child(
-                button("module-export-curves", self.s().text("导出可见曲线"), false)
-                    .disabled(
-                        self.exporting || self.computing_dvh || self.displayed_curves().is_empty(),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
-            )
-            .into_any_element()
-    }
-
     fn spatial_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut view = div().flex().flex_col().gap_1();
         if let Some(focus) = &self.spatial_focus {
@@ -5523,7 +5446,7 @@ impl Desktop {
             .p_3()
             .bg(rgb(0x202630))
             .child(
-                button("sidebar-close", self.s().text("收起侧栏"), false).on_click(cx.listener(
+                button("sidebar-close", self.s().text("收起"), false).on_click(cx.listener(
                     |this, _, window, cx| {
                         if WorkspaceState::is_compact(window.viewport_size().width.into()) {
                             this.workspace.compact_panel = None;
@@ -5922,7 +5845,7 @@ impl Desktop {
             let object = &self.objects[index];
             row = row.child(self.object_checkbox(&node.key, object, cx));
         }
-        // 行标签保持简洁；剂量/Beam 详情移至右侧「计划信息」按选择动态显示。
+        // 行标签保持简洁；剂量/Beam 详情移至右侧「信息」按选择动态显示。
         let label = node.label.clone();
         let key = node.key.clone();
         if depth == 0 && self.data.is_some() {
@@ -6029,7 +5952,7 @@ impl Desktop {
     }
 
     /// 展开区：仅 RS 已加载行/已加载结构容器显示 ROI 工具栏与表格（ROI 内容保留）；
-    /// 剂量/Beam 信息已移至右侧「计划信息」，按树选择动态显示。
+    /// 剂量/Beam 信息已移至右侧「信息」，按树选择动态显示。
     fn tree_expand_area(
         &self,
         node: &crate::display_tree::DisplayNode,
@@ -6232,7 +6155,7 @@ impl Desktop {
     }
 
     /// 节点是否可展开：仅 RS 相关行（已加载结构容器或已加载 RTSTRUCT）；
-    /// RD/RP 信息已移至右侧计划信息面板，行不再提供展开区。
+    /// RD/RP 信息已移至右侧信息面板，行不再提供展开区。
     fn node_expandable(&self, key: &str) -> bool {
         self.node_info(key).is_some_and(|(object, loaded_struct)| {
             loaded_struct
@@ -6887,12 +6810,12 @@ impl Render for Desktop {
         let closable = self.data.is_some() || self.loading;
         let file_controls = toolbar_group("toolbar-file")
             .child(
-                button("import", "open", false)
+                button("import", self.s().text("打开"), false)
                     .tooltip(self.s().text("导入 DICOM"))
                     .on_click(cx.listener(|this, _, _, cx| this.import(cx))),
             )
             .child(
-                button("close", "close", false)
+                button("close", self.s().text("关闭"), false)
                     .tooltip(self.s().text("关闭患者"))
                     .disabled(!closable)
                     .on_click(cx.listener(|this, _, window, cx| this.close_patient(window, cx))),
@@ -6935,16 +6858,20 @@ impl Render for Desktop {
                 )),
             );
         }
-        let toolbar = div()
+        // 工具控件嵌入页签行空余位置：弹性填充剩余宽度，溢出时组内横向滚动。
+        let toolbar_row = div()
+            .id("workspace-toolbar")
             .flex()
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap_1()
-            .p_1()
-            .bg(rgb(0x252d39))
+            .overflow_x_scroll()
             .child(file_controls)
             .child(tools)
             .child(window_controls);
+        #[cfg(test)]
+        let toolbar_row = toolbar_row.test_support();
         let mut tabs = div()
             .flex()
             .flex_shrink_0()
@@ -6966,6 +6893,7 @@ impl Render for Desktop {
                 ),
             );
         }
+        tabs = tabs.child(toolbar_row);
         let mut body = div().flex().flex_col().flex_1().min_w_0().min_h_0();
         if self.workspace.tab == WorkspaceTab::Sfrt {
             body = body.child(self.sfrt_panel(cx));
@@ -7124,15 +7052,6 @@ impl Render for Desktop {
             }
             content = row;
         }
-        let toolbar = div()
-            .id("workspace-toolbar")
-            .w_full()
-            .flex()
-            .flex_shrink_0()
-            .overflow_x_scroll()
-            .child(toolbar);
-        #[cfg(test)]
-        let toolbar = toolbar.test_support();
         div()
             .key_context("rtview")
             .track_focus(&self.focus)
@@ -7199,9 +7118,6 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, _: &RevealModulePlan, _, cx| {
                 this.toggle_module_from_menu(Module::Plan, cx)
             }))
-            .on_action(cx.listener(|this, _: &RevealModuleStructures, _, cx| {
-                this.toggle_module_from_menu(Module::Structures, cx)
-            }))
             .on_action(cx.listener(|this, _: &RevealModuleIsodose, _, cx| {
                 this.toggle_module_from_menu(Module::Isodose, cx)
             }))
@@ -7213,9 +7129,6 @@ impl Render for Desktop {
             }))
             .on_action(cx.listener(|this, _: &RevealModuleWash, _, cx| {
                 this.toggle_module_from_menu(Module::Wash, cx)
-            }))
-            .on_action(cx.listener(|this, _: &RevealModuleExport, _, cx| {
-                this.toggle_module_from_menu(Module::Export, cx)
             }))
             .on_action(cx.listener(|this, _: &RevealModuleSpatial, _, cx| {
                 this.toggle_module_from_menu(Module::Spatial, cx)
@@ -7268,7 +7181,6 @@ impl Render for Desktop {
             }))
             .child(tabs)
             .child(content)
-            .child(toolbar)
             .child(
                 div()
                     .h_7()
@@ -7277,52 +7189,9 @@ impl Render for Desktop {
                     .items_center()
                     .text_xs()
                     .bg(rgb(0x252d39))
+                    // 状态栏仅保留状态消息与任务指示；计数与坐标详情已在视图内显示。
                     .child(self.status.render(self.lang).to_owned())
-                    .child(self.task_indicators(cx))
-                    .child(
-                        self.s().format(
-                            "dvh_counts",
-                            &[
-                                self.rois
-                                    .iter()
-                                    .filter(|roi| roi.dvh_selected)
-                                    .count()
-                                    .to_string(),
-                                self.curves.len().to_string(),
-                                self.curves
-                                    .iter()
-                                    .filter(|curve| {
-                                        self.rois
-                                            .iter()
-                                            .any(|roi| roi.id == curve.id && roi.visible[2])
-                                    })
-                                    .count()
-                                    .to_string(),
-                            ],
-                        ),
-                    )
-                    .child(self.cursor_patient.map_or_else(
-                        || "".to_string(),
-                        |p| {
-                            self.s().format(
-                                "cursor",
-                                &[
-                                    format!("{:.2}", p[0]),
-                                    format!("{:.2}", p[1]),
-                                    format!("{:.2}", p[2]),
-                                ],
-                            )
-                        },
-                    ))
-                    .child(self.spatial_focus.as_ref().map_or_else(
-                        || "".to_string(),
-                        |focus| {
-                            format!(
-                                " · LPS mm [{:.2}, {:.2}, {:.2}]",
-                                focus.patient[0], focus.patient[1], focus.patient[2]
-                            )
-                        },
-                    )),
+                    .child(self.task_indicators(cx)),
             )
     }
 }

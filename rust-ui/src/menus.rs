@@ -6,10 +6,9 @@ use gpui_kit::{Action, AnyWindowHandle, App, Entity, Menu, MenuItem, actions};
 use crate::app::{
     CancelTasks, Chinese, ClosePatient, Desktop, DoseAxial, DoseHorizontal, DoseThreeView,
     DoseVertical, English, FitAll, FitSelected, Import, Quit, Reset, ResetLayout, RestoreLayout,
-    RevealModuleDvh, RevealModuleExport, RevealModuleIsodose, RevealModulePlan,
-    RevealModuleSpatial, RevealModuleStructures, RevealModuleWash, RevealModuleWindow,
-    ToggleInspector, ToggleSidebar, View2D, View2DRow, View2DSingle, View3D, ViewDoseDvh, ViewDvh,
-    WorkspaceDose, WorkspaceSfrt, WorkspaceStructures, WorkspaceThreeD,
+    RevealModuleDvh, RevealModuleIsodose, RevealModulePlan, RevealModuleSpatial, RevealModuleWash,
+    RevealModuleWindow, ToggleInspector, ToggleSidebar, View2D, View2DRow, View2DSingle, View3D,
+    ViewDoseDvh, ViewDvh, WorkspaceDose, WorkspaceSfrt, WorkspaceStructures, WorkspaceThreeD,
 };
 use crate::lang::Lang;
 use crate::modules::Module;
@@ -32,7 +31,7 @@ pub struct MenuState {
     pub inspector_open: bool,
     pub restorable: bool,
     /// 模块启用状态，索引与 `Module::ALL` 一致；视图→模块子菜单据此打勾。
-    pub modules: [bool; 8],
+    pub modules: [bool; 6],
 }
 
 impl MenuState {
@@ -219,10 +218,8 @@ fn build_menus(state: MenuState) -> Vec<Menu> {
                 .checked(dose && state.dose_image_mode == DoseImageMode::ThreeView),
             ])),
             MenuItem::submenu(Menu::new(label("模块", "Modules")).items(vec![
-                MenuItem::action("计划信息", RevealModulePlan)
+                MenuItem::action("信息", RevealModulePlan)
                     .checked(state.module_enabled(Module::Plan)),
-                MenuItem::action("结构", RevealModuleStructures)
-                    .checked(state.module_enabled(Module::Structures)),
                 MenuItem::action("等剂量", RevealModuleIsodose)
                     .checked(state.module_enabled(Module::Isodose)),
                 MenuItem::action("窗宽窗位", RevealModuleWindow)
@@ -231,8 +228,6 @@ fn build_menus(state: MenuState) -> Vec<Menu> {
                     .checked(state.module_enabled(Module::Dvh)),
                 MenuItem::action("剂量叠加", RevealModuleWash)
                     .checked(state.module_enabled(Module::Wash)),
-                MenuItem::action("导出", RevealModuleExport)
-                    .checked(state.module_enabled(Module::Export)),
                 MenuItem::action("空间定位", RevealModuleSpatial)
                     .checked(state.module_enabled(Module::Spatial)),
             ])),
@@ -289,7 +284,7 @@ mod tests {
             sidebar_open: true,
             inspector_open: false,
             restorable: false,
-            modules: [true; 8],
+            modules: [true; 6],
         }
     }
 
@@ -439,19 +434,17 @@ mod tests {
 
     #[test]
     fn module_menu_checks_follow_enabled_state() {
-        let mut modules = [false; 8];
-        // ALL[0]=Plan、ALL[7]=Spatial；索引与 Module::ALL 顺序一致。
+        let mut modules = [false; 6];
+        // ALL[0]=Plan、ALL[5]=Spatial；索引与 Module::ALL 顺序一致。
         modules[0] = true;
-        modules[7] = true;
+        modules[5] = true;
         let menus = build_menus(MenuState { modules, ..state() });
         let modules_menu = submenu(&menus[2].items[2]);
         assert_action::<RevealModulePlan>(&modules_menu[0], true, false);
-        assert_action::<RevealModuleStructures>(&modules_menu[1], false, false);
-        assert_action::<RevealModuleIsodose>(&modules_menu[2], false, false);
-        assert_action::<RevealModuleWindow>(&modules_menu[3], false, false);
-        assert_action::<RevealModuleDvh>(&modules_menu[4], false, false);
-        assert_action::<RevealModuleWash>(&modules_menu[5], false, false);
-        assert_action::<RevealModuleExport>(&modules_menu[6], false, false);
-        assert_action::<RevealModuleSpatial>(&modules_menu[7], true, false);
+        assert_action::<RevealModuleIsodose>(&modules_menu[1], false, false);
+        assert_action::<RevealModuleWindow>(&modules_menu[2], false, false);
+        assert_action::<RevealModuleDvh>(&modules_menu[3], false, false);
+        assert_action::<RevealModuleWash>(&modules_menu[4], false, false);
+        assert_action::<RevealModuleSpatial>(&modules_menu[5], true, false);
     }
 }

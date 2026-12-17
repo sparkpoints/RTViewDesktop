@@ -216,7 +216,7 @@ impl Desktop {
             .map(|d| [d.width, d.height, d.slice_count]);
         let overlay = canvas(
             |_, _, _| (),
-            move |bounds, _, window, cx| {
+            move |bounds, _, window, _cx| {
                 if revision.get() != expected_revision {
                     return;
                 }
@@ -327,45 +327,6 @@ impl Desktop {
                         );
                     }
                 }
-                let state = match status {
-                    SliceStatus::Idle => labels.text("空闲"),
-                    SliceStatus::Pending => labels.text("更新中"),
-                    SliceStatus::Ready => labels.text("已显示"),
-                    SliceStatus::Failed => labels.text("失败"),
-                    SliceStatus::Cancelled => labels.text("已取消"),
-                };
-                let text = labels.format(
-                    "image_pending_title",
-                    &[
-                        labels.axes()[axis].to_string(),
-                        frame.key.index.to_string(),
-                        voxel[AXES[axis]].to_string(),
-                        state.to_string(),
-                    ],
-                );
-                draw::text(
-                    window,
-                    cx,
-                    text,
-                    [
-                        f32::from(bounds.origin.x) + 10.,
-                        f32::from(bounds.origin.y) + 8.,
-                    ],
-                    rgb(0x9bb8d5).into(),
-                    11.,
-                );
-                let coord_text = format!("x:{}  y:{}  z:{}", voxel[0], voxel[1], voxel[2]);
-                draw::text(
-                    window,
-                    cx,
-                    coord_text,
-                    [
-                        f32::from(bounds.origin.x) + 10.,
-                        f32::from(bounds.origin.y) + 22.,
-                    ],
-                    rgb(0x9bb8d5).into(),
-                    11.,
-                );
                 if item.trace.try_mark_once(Stage::Paint) {
                     let trace = item.trace.clone();
                     window.on_next_frame(move |_, _| {

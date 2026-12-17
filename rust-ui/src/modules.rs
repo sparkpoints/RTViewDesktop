@@ -7,25 +7,21 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Module {
     Plan,
-    Structures,
     Isodose,
     Window,
     Dvh,
     Wash,
-    Export,
     Spatial,
 }
 
 impl Module {
     /// 面板顺序即此数组顺序；新增模块需同步 ALL、key/label 与 app.rs 分发分支。
-    pub const ALL: [Module; 8] = [
+    pub const ALL: [Module; 6] = [
         Module::Plan,
-        Module::Structures,
         Module::Isodose,
         Module::Window,
         Module::Dvh,
         Module::Wash,
-        Module::Export,
         Module::Spatial,
     ];
 
@@ -33,25 +29,21 @@ impl Module {
     pub fn key(self) -> &'static str {
         match self {
             Module::Plan => "plan",
-            Module::Structures => "structures",
             Module::Isodose => "isodose",
             Module::Window => "window",
             Module::Dvh => "dvh",
             Module::Wash => "wash",
-            Module::Export => "export",
             Module::Spatial => "spatial",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Module::Plan => "计划信息",
-            Module::Structures => "结构",
+            Module::Plan => "信息",
             Module::Isodose => "等剂量",
             Module::Window => "窗宽窗位",
             Module::Dvh => "DVH",
             Module::Wash => "剂量叠加",
-            Module::Export => "导出",
             Module::Spatial => "空间定位",
         }
     }

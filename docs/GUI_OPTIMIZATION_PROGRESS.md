@@ -20,6 +20,7 @@
 | P5 侧栏数据树与 ROI 编辑 | ✅ 完成（代码 + 测试全绿） | RustStation 式平铺树（CT/RP/RD/RS + 复选框）、ROI 复制/删除内存工作副本、菜单模块开关、删除 Data 页、信息保护；见下「P5 已做项」 |
 | 侧栏数据树重组（分组层级） | ✅ 完成（代码 + 测试全绿） | CT→RS→RD→RP 分组层级 + 引导线，选中信息右移计划信息面板，左树保持简洁；见下「侧栏数据树重组已做项」 |
 | 工作区重构（2D/DVH/3D/SFRT） | ✅ 完成（代码 + 测试全绿） | 四页签取代概览，布局/剂量布局菜单合并（页面 1/2/3 预设 + 最大化/还原），工具栏下移紧凑化，图层 x/y/z 坐标显示，左栏去「患者」头；见下「工作区重构已做项」 |
+| UI 文案与布局优化 | ✅ 完成（代码 + 测试全绿） | 工具栏移入页签行，按钮文案中文化，切片标题显示 cm 坐标，移除结构/导出模块，状态栏精简；见下「UI 文案与布局优化已做项」 |
 
 ## 当前状态（2026-12-16）
 
@@ -289,16 +290,40 @@
 5. **测试适配**：① `sidebar-display` 按钮随「患者」页签栏删除——相关点击改为直接状态断言；② wireframe 最大化测试先切 3D 页签（wireframe 仅在 3D 页渲染），影像最大化回 2D 后切 DVH 验证清理；③ quad 拖拽尺寸断言删除（新布局无 resizable）；④ 全局替换 `Mode::Image`→`ImageStack`、`AxialFocus`→`ImageSingle`、`WorkspaceOverview`→`WorkspaceStructures`、`ViewAxial`→`View2DSingle`；⑤ settings 无效值回退测试改按 `WorkspaceTab::ALL` 定位 Dose 槽位（页签顺序变化使硬编码索引 2 失效）。
 6. **页签 id 变更**：`workspace-structures`→`workspace-2d`、`workspace-dose`→`workspace-dvh`、`workspace-overview` 移除、新增 `workspace-sfrt`；测试与菜单按新 id 引用。
 
+## UI 文案与布局优化已做项（2026-12-17，代码 + 测试全绿；工具栏移入页签行、中文化、cm 坐标、模块精简、状态栏精简）
+
+### 修改文件
+
+| 文件 | 改动 |
+|---|---|
+| `rust-ui/src/app.rs` | ① 工具栏从窗口底部移入页签行空余位置：`workspace-toolbar` 容器（flex_1 + min_w_0 + overflow_x_scroll，test_support 保留）追加在 4 个页签后，包裹 file/tools/window 三组；旧底部包装删除。② `open`/`close` 英文字面量改 `s().text("打开")`/`s().text("关闭")`（元素 id 不变）；侧栏收起按钮「收起侧栏」→「收起」。③ `image_view` 标题：删「轴位 · 已显示」状态文本，改显十字线患者坐标 `轴位 · x:{} y:{} z:{} cm`（`PatientGeometry::from_data` + `voxel_to_patient`，几何不可用时回退平面名）。④ 移除 Structures/Export 模块：删 `structures_section`/`export_section` 与 `RevealModuleStructures`/`RevealModuleExport` action 及监听；`focused_rois` 仅留 Dvh/Spatial；`RoiGroup`/`roi_bounds` import 随之移除（库代码保留）。⑤ 状态栏仅留状态消息 + 任务指示，删 dvh_counts/光标坐标/LPS 焦点三段（`cursor_patient` 机制保留，仅删显示）。⑥ `viewer_title` 最大化按钮加 mouse-down 拦截包装层，避免双击按钮时与标题双击处理器叠加为双重 toggle。 |
+| `rust-ui/src/modules.rs` | `Module` 删 `Structures`/`Export` 变体，`ALL` 8→6；`Plan` label「计划信息」→「信息」。 |
+| `rust-ui/src/menus.rs` | 模块子菜单删结构/导出项、「计划信息」→「信息」；`MenuState.modules` [bool;8]→[bool;6]；模块菜单测试重新索引。 |
+| `rust-ui/src/main.rs` | 删 `cmd-shift-2`(Structures)/`cmd-shift-7`(Export) 键绑定，余下模块 reveal 重编号为 cmd-shift-1..6（Plan/Isodose/Window/Dvh/Wash/Spatial）。 |
+| `rust-ui/src/slice_view.rs` | 删 overlay「轴位 · 显示 N → 目标 M · 已显示」状态文本与体素索引文本（cm 坐标移至标题栏，overlay 仅留十字线）。 |
+| `rust-ui/src/lang.rs` | 新增 打开/收起/信息 3 条；DVH Statistics、Export CSV + Source 复用既有条目（不重复加键，lang 测试检查键唯一性）。 |
+| `rust-ui/src/settings.rs` | 模块持久化测试 `Module::Export` 改 `Module::Wash`（变体已删）。旧 `module_structures`/`module_export` 行成为未知键：保留但忽略。 |
+| `rust-ui/src/app_tests.rs` | `typed_roi_explorer_*` 测试删 `roi-assign-targets` 点击与分组断言（分组 UI 随 Structures 模块移除；`roi_explorer` 库与自身测试保留）。 |
+
+### 本轮关键决策记录（接手勿回退）
+
+1. **cm 坐标放标题栏而非 overlay**：gpui-kit `double_click` 测试助手点击元素中心并发 2 对 down/up；标题过短（仅平面名）时中心落在最大化按钮上，按钮 on_click 与标题双击处理器叠加为双重 toggle（净效果为零）致测试失败。cm 坐标入标题（`轴位 · x:{} y:{} z:{} cm`）既满足需求又保证中心落在文本区；overlay 不再重复坐标。
+2. **ROI 分组分配 UI 随 Structures 模块移除**：`roi-assign-*` 按钮仅存在于 structures_section；`roi_explorer.group()/assign()` 库代码与测试保留（pub，无告警）。后续如需分组 UI 须放入新模块。
+3. **最大化按钮包装层拦截 mouse-down**：双击最大化按钮不再触发标题栏双击处理器（由按钮 on_click 独立处理），避免「up1 toggle + down2 标题 toggle + up2 状态丢失」净效果为零；单击按钮行为不变。
+4. **`export()` 机制保留**：仅删 Export 模块 UI；`export`/`export_curves`/`PendingExport`/统计窗导出按钮（`stats-export`，文案经 lang 条目「Export CSV + Source」）全部保留。
+5. **cmd-shift 重编号**：模块 reveal 快捷键由 8 个变 6 个连续编号（cmd-shift-1..6）；旧键位（如 cmd-shift-8=Spatial）需重新记忆。
+6. **统计窗文案经 lang 本地化**：`DVH Statistics`→「DVH 统计」、`Export CSV + Source`→「导出 CSV 与来源」均复用既有 TEXT 条目，未新增重复键。
+
 ## 关键决策（接手前必读）
 
 1. **包名是 `rtview-desktop`**（目录 `rust-ui/`）。AGENTS.md 写的 `cargo test -p rust-ui` 是错的，所有命令用 `-p rtview-desktop --locked`。
-2. **gpui-kit 0.7.3 的 `actions!` 宏不支持载荷 action**，故用 8 个零字段 action（`RevealModulePlan…RevealModuleSpatial`），与现有 MenuCommand 模式一致。
+2. **gpui-kit 0.7.3 的 `actions!` 宏不支持载荷 action**，故用零字段 action（现 6 个：`RevealModulePlan…RevealModuleSpatial`，Structures/Export 已移除），与现有 MenuCommand 模式一致。
 3. **实体不重复渲染**：`InputState`/`SliderState` 实体只能渲染在一处。dose/wash 实体在模块面板（sidebar 的 DoseLevels tab 已删）；WC/WW 输入保留工具栏（模块 window 段只放只读值+预设按钮）；`step_input` 保留 dvh_panel。
 4. **模块面板保留旧 ID**：`workspace-inspector`、`inspector-close`、`dose-level-rows`、`isodose-unit`、`color-wash-opacity`、`isodose-relative/absolute`、`dose-0..6`、`dose-all` 等，保证测试兼容。
 5. **Focus 联动**：`focused_rois()` 每帧从"展开的模块"派生（折叠即消失），在 wire_view 与 slice_canvas 加粗；`selected_roi` 原有加粗保留，focus 是超集。
-6. **持久化格式**：`settings.conf` 增加 `module_<key>=on|off`（8 行）+ `modules_open=<逗号键>`；缺失 `module_*` 默认 on，缺失 `modules_open` 默认全展开。
+6. **持久化格式**：`settings.conf` 增加 `module_<key>=on|off`（现 6 行；旧 `module_structures`/`module_export` 行保留但忽略）+ `modules_open=<逗号键>`；缺失 `module_*` 默认 on，缺失 `modules_open` 默认全展开。
 7. **测试确定性**：模块偏好在 `Desktop::new` 取默认值，真实 settings 由 main.rs 注入（测试不读 HOME）。
-8. **`test_support()` 要求元素有 ID**：被 `#[cfg(test)] .test_support()` 包裹的容器 div 必须 `.id(...)`，否则渲染时 panic。8 个 `*_section` 中 isodose/wash 有此包裹，均已确认有 ID。
+8. **`test_support()` 要求元素有 ID**：被 `#[cfg(test)] .test_support()` 包裹的容器 div 必须 `.id(...)`，否则渲染时 panic。各 `*_section` 中 isodose/wash 有此包裹，均已确认有 ID。
 9. `plot.rs` / `dvh_stats.rs` 数学语义不可动（权威实现）。
 10. **面板宽度禁用 resizable 组**：`adjust_to_container_size` 在面板 size 被闩锁后会按比例缩放全组，污染固定宽度（详见「P3 关键决策记录」）。面板宽度目前仅持久化不可拖拽；后续如需拖拽，用专用 drag handle 实现。
 11. **树导航键绑定必须用 `Some("rtview-tree")` 上下文**：全局绑定会在输入框聚焦时误触发（方向键/退格也是文本编辑键）；树容器需 `.track_focus(&tree_handle)`，行点击需显式 `window.focus(&tree_handle)`，否则 dispatch path 不含树上下文。

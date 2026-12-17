@@ -490,13 +490,13 @@ mod tests {
         let mut prefs = Preferences::default();
         prefs.modules.open.remove(&Module::Dvh);
         // 关闭模块的展开状态不持久化（open_keys 过滤），两侧保持一致。
-        prefs.modules.enabled.remove(&Module::Export);
-        prefs.modules.open.remove(&Module::Export);
+        prefs.modules.enabled.remove(&Module::Wash);
+        prefs.modules.open.remove(&Module::Wash);
         save_all_to(&path, &prefs).unwrap();
         let loaded = load_all_from(&path);
         assert_eq!(loaded.modules, prefs.modules);
         // open 集合不携带被关闭模块的展开状态。
-        assert!(!loaded.modules.is_open(Module::Export));
+        assert!(!loaded.modules.is_open(Module::Wash));
     }
 
     #[test]

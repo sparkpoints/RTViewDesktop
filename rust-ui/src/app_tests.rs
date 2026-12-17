@@ -2423,7 +2423,6 @@ fn patient_dose_dropdown_handles_multiple_objects_none_and_auto(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn typed_roi_explorer_flat_search_solo_and_locate_are_identity_safe(cx: &mut TestAppContext) {
-    use crate::roi_explorer::RoiGroup;
     use std::sync::Arc;
     let (handle, desktop) = setup(cx);
     inject_demo(handle, &desktop, cx);
@@ -2455,15 +2454,6 @@ fn typed_roi_explorer_flat_search_solo_and_locate_are_identity_safe(cx: &mut Tes
                 crate::menus::MenuCommand::ToggleInspector,
                 window,
                 cx,
-            );
-            window.click("roi-assign-targets", cx);
-            assert_eq!(
-                desktop.read(cx).roi_explorer.group(&ids[1]),
-                RoiGroup::Targets
-            );
-            assert_eq!(
-                desktop.read(cx).roi_explorer.group(&ids[0]),
-                RoiGroup::Unassigned
             );
             window.click("inspector-close", cx);
             desktop.update(cx, |view, cx| {
