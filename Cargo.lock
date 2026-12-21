@@ -5060,6 +5060,7 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -6166,11 +6167,19 @@ dependencies = [
  "metal",
  "ndarray",
  "objc",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
+ "pollster 0.4.0",
  "rayon",
  "rtview-core",
  "serde",
  "serde_json",
  "sfrt-core",
+ "wgpu",
 ]
 
 [[package]]

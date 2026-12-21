@@ -94,7 +94,7 @@ fn main() {
             cx.on_action(|_: &Quit, cx| cx.quit());
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some("RTView-Hybrid · Rust + GPUI".into()),
+                    title: Some("RTView Desktop".into()),
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

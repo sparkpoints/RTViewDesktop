@@ -186,7 +186,14 @@ pub fn compute_slice(
             check_cancel(cancel)?;
             let mut matched_contours = Vec::new();
             if let Some(roi) = dicom_data.roi(roi_id) {
-                for contour in &roi.contours {
+                // 包围盒索引与 contours 平行；长度不一致（索引过期）时整体回退暴力扫描。
+                let bounds = dicom_data
+                    .rois
+                    .iter()
+                    .position(|r| dicom_data.roi_id(r) == *roi_id)
+                    .and_then(|i| dicom_data.roi_contour_z.get(i))
+                    .filter(|b| b.len() == roi.contours.len());
+                for (contour_idx, contour) in roi.contours.iter().enumerate() {
                     check_cancel(cancel)?;
                     if contour.points.len() < 3 || contour.points.len() % 3 != 0 {
                         continue;
@@ -194,6 +201,19 @@ pub fn compute_slice(
 
                     let mut points_2d = Vec::new();
                     let mut matched = false;
+
+                    // 层外轮廓整段跳过：目标轴坐标全部落在匹配窗口之外。
+                    // 匹配语义为 |coord - idx| < 0.5，故仅当包围盒完全越界才跳过（保守）。
+                    if let Some((lo, hi)) = bounds.map(|b| match orientation {
+                        Orientation::Axial => b[contour_idx].s,
+                        Orientation::Coronal => b[contour_idx].r,
+                        Orientation::Sagittal => b[contour_idx].c,
+                    }) {
+                        let target = idx as f64;
+                        if lo > target + 0.5 || hi < target - 0.5 {
+                            continue;
+                        }
+                    }
 
                     match orientation {
                         Orientation::Axial => {
@@ -517,6 +537,175 @@ mod tests {
         );
     }
 
+    /// 合成 8×8×6 体数据 + 1 ROI 3 个方形轮廓（z=1,3,5，世界坐标=体素坐标，identity 几何），
+    /// 验证包围盒索引与暴力扫描结果逐字节一致，且层外轮廓被正确跳过。
+    #[test]
+    fn contour_z_bounds_index_matches_bruteforce_and_skips_out_of_slice() {
+        use crate::dicom_parser::{
+            build_roi_contour_z_bounds, ContourZBounds, DicomRoi, RoiContour,
+        };
+        let (width, height, slices) = (8usize, 8usize, 6usize);
+        let pixels = ndarray::Array3::from_shape_fn((slices, height, width), |(z, y, x)| {
+            (100 * z + 10 * y + x) as i16
+        });
+        let contours: Vec<RoiContour> = (1usize..=5)
+            .step_by(2)
+            .map(|z| RoiContour {
+                points: vec![
+                    1.0, 1.0, z as f32, 5.0, 1.0, z as f32, 5.0, 4.0, z as f32, 1.0, 4.0, z as f32,
+                ],
+            })
+            .collect();
+        let rois = vec![DicomRoi {
+            name: "Box".into(),
+            number: 1,
+            color: [57, 135, 229],
+            contours,
+        }];
+        let indexed = DicomData {
+            patient_name: "ZIndex".into(),
+            patient_id: "ZINDEX-NOT-PATIENT".into(),
+            plan_name: "zindex".into(),
+            slice_count: slices,
+            width,
+            height,
+            pixel_data: Arc::new(pixels.clone()),
+            rois: Arc::new(rois.clone()),
+            roi_contour_z: build_roi_contour_z_bounds(
+                (0.0, 0.0, 0.0),
+                (1.0, 1.0, 1.0),
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                &rois,
+            ),
+            dose_grid: None,
+            dose_maximum: Default::default(),
+            total_dose: 0.0,
+            pixel_spacing: (1.0, 1.0, 1.0),
+            origin: (0.0, 0.0, 0.0),
+            frame_of_reference_uid: "zindex.fridor".into(),
+            series_instance_uid: "zindex.series".into(),
+            study_instance_uid: "zindex.study".into(),
+            sop_instance_uids: std::collections::HashSet::new(),
+            sop_instance_uids_ordered: Vec::new(),
+            ct_source_files: Vec::new(),
+            dose_origin: (0.0, 0.0, 0.0),
+            dose_spacing: (1.0, 1.0, 1.0),
+            row_dir: (1.0, 0.0, 0.0),
+            col_dir: (0.0, 1.0, 0.0),
+            dose_row_dir: (1.0, 0.0, 0.0),
+            dose_col_dir: (0.0, 1.0, 0.0),
+            fractions: 1,
+            machine_id: "ZIndex".into(),
+            struct_uid: "zindex.struct".into(),
+            plan_uid: "zindex.plan".into(),
+            dose_uid: "zindex.dose".into(),
+            ct_content_revision: "zindex:ct-v1".into(),
+            content_revision: "zindex:study-v1".into(),
+            rt_content_revisions: [
+                Some("zindex:zindex.struct".into()),
+                Some("zindex:zindex.plan".into()),
+                Some("zindex:zindex.dose".into()),
+            ],
+            plan_metadata: Arc::new(crate::dicom_parser::PlanMetadata::default()),
+        };
+        let mut plain = indexed.clone();
+        plain.roi_contour_z = Arc::new(Vec::new());
+        // 索引与 contours 平行：3 个轮廓，s 边界分别为 1/3/5。
+        let bounds = &indexed.roi_contour_z[0];
+        assert_eq!(bounds.len(), 3);
+        for (b, z) in bounds.iter().zip([1.0, 3.0, 5.0]) {
+            assert_eq!(b.s, (z, z));
+            assert_eq!(b.c, (1.0, 5.0));
+            assert_eq!(b.r, (1.0, 4.0));
+        }
+        // 畸形轮廓哨兵：永不跳过。
+        let malformed = vec![DicomRoi {
+            name: "Bad".into(),
+            number: 2,
+            color: [0, 0, 0],
+            contours: vec![RoiContour {
+                points: vec![1.0, 2.0],
+            }],
+        }];
+        let malformed_bounds = build_roi_contour_z_bounds(
+            (0.0, 0.0, 0.0),
+            (1.0, 1.0, 1.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            &malformed,
+        );
+        let sentinel = (-f64::INFINITY, f64::INFINITY);
+        assert_eq!(
+            malformed_bounds[0][0],
+            ContourZBounds {
+                c: sentinel,
+                r: sentinel,
+                s: sentinel
+            }
+        );
+
+        let cancel = AtomicBool::new(false);
+        // 三轴全量对比：有索引 vs 暴力扫描，逐字节一致。
+        for (axis, index, max_index) in [
+            (Orientation::Axial, 0usize, 5usize),
+            (Orientation::Coronal, 0usize, 7usize),
+            (Orientation::Sagittal, 0usize, 7usize),
+        ] {
+            let mut req = request(axis, index);
+            req.visible_rois = vec![indexed.roi_id(&indexed.rois[0])];
+            let indexed_result = compute_slice(&indexed, &req, &cancel).unwrap();
+            let plain_result = compute_slice(&plain, &req, &cancel).unwrap();
+            assert_eq!(indexed_result.gray, plain_result.gray);
+            assert_eq!(
+                indexed_result.roi_contours.len(),
+                plain_result.roi_contours.len()
+            );
+            for (actual, expected) in indexed_result
+                .roi_contours
+                .iter()
+                .zip(&plain_result.roi_contours)
+            {
+                assert_eq!(actual.id, expected.id);
+                assert_eq!(actual.name, expected.name);
+                assert_eq!(actual.color, expected.color);
+                assert_eq!(actual.points, expected.points);
+            }
+            for index in 0..=max_index {
+                let mut req = request(axis, index);
+                req.visible_rois = vec![indexed.roi_id(&indexed.rois[0])];
+                let indexed_result = compute_slice(&indexed, &req, &cancel).unwrap();
+                let plain_result = compute_slice(&plain, &req, &cancel).unwrap();
+                assert_eq!(indexed_result.gray, plain_result.gray);
+                assert_eq!(
+                    indexed_result.roi_contours.len(),
+                    plain_result.roi_contours.len()
+                );
+                for (actual, expected) in indexed_result
+                    .roi_contours
+                    .iter()
+                    .zip(&plain_result.roi_contours)
+                {
+                    assert_eq!(actual.points, expected.points);
+                }
+            }
+        }
+        // 跳过生效：Axial 仅 z=1,3,5 有轮廓，0/2/4 无。
+        let mut req = request(Orientation::Axial, 0);
+        req.visible_rois = vec![indexed.roi_id(&indexed.rois[0])];
+        assert!(compute_slice(&indexed, &req, &cancel)
+            .unwrap()
+            .roi_contours
+            .is_empty());
+        for z in [1usize, 3, 5] {
+            let mut req = request(Orientation::Axial, z);
+            req.visible_rois = vec![indexed.roi_id(&indexed.rois[0])];
+            let result = compute_slice(&indexed, &req, &cancel).unwrap();
+            assert_eq!(result.roi_contours.len(), 1);
+            assert_eq!(result.roi_contours[0].points.len(), 4);
+        }
+    }
+
     #[test]
     fn shared_isodose_palette_preserves_integer_cast_boundaries() {
         for (percentage, color) in [
@@ -590,6 +779,8 @@ mod tests {
                 height,
                 pixel_data: Arc::new(pixels),
                 rois: Arc::new(roi_list),
+                // 空索引：bench 测真实计算路径，不跳过。
+                roi_contour_z: Arc::new(Vec::new()),
                 dose_grid: Some(Arc::new(dose)),
                 dose_maximum: Default::default(),
                 total_dose: 60.0,

@@ -76,7 +76,7 @@ fn sidebar_catalog_and_pending_title_keep_two_distinct_entries_and_arguments() {
 }
 
 #[gpui_kit::test]
-fn patient_sidebar_roi_image_column_keeps_default_visibility_and_shared_scroll(
+fn patient_sidebar_roi_image_column_keeps_default_visibility_and_fixed_header_scroll(
     cx: &mut TestAppContext,
 ) {
     let (handle, desktop) = setup_sidebar(cx, true);
@@ -144,18 +144,69 @@ fn patient_sidebar_roi_image_column_keeps_default_visibility_and_shared_scroll(
         window.click("roi-0-0", cx);
         assert_eq!(desktop.read(cx).rois[0].visible, [true, false, false]);
         assert!(Arc::ptr_eq(desktop.read(cx).data.as_ref().unwrap(), &data));
+        // ROI 列表为内部滚动 + 固定表头：滚 roi-rows 时表头不动，
+        // 可见窗口外的行被虚拟化裁出元素树，滚回顶部后恢复渲染。
         let header = window.find("roi-table-header").bounds();
-        let first = window.find("roi-select-0").bounds();
-        window.scroll("sidebar", ScrollDelta::Pixels(point(px(0.), px(-500.))), cx);
-        let scrolled_header = window.find("roi-table-header").bounds();
-        let scrolled_first = window.find("roi-select-0").bounds();
-        assert!(scrolled_header.origin.y < header.origin.y);
-        assert_eq!(
-            scrolled_header.origin.y - header.origin.y,
-            scrolled_first.origin.y - first.origin.y
+        window.scroll(
+            "roi-rows",
+            ScrollDelta::Pixels(point(px(0.), px(-500.))),
+            cx,
         );
-        window.scroll("sidebar", ScrollDelta::Pixels(point(px(0.), px(500.))), cx);
-        assert!(window.find("all-0").visible());
+        assert_eq!(window.find("roi-table-header").bounds(), header);
+        assert!(desktop.read(cx).roi_scroll.offset().y < px(0.));
+        assert!(window.try_find("roi-select-0").is_none());
+        assert!(window.try_find("roi-select-41").is_none());
+        assert!(window.try_find("roi-select-20").is_some());
+        window.scroll("roi-rows", ScrollDelta::Pixels(point(px(0.), px(500.))), cx);
+        assert!(window.try_find("roi-select-0").is_some());
+    })
+    .unwrap();
+}
+
+// 回归：滚动偏移瞬间超出内容高度（惯性滚动/过滤收缩/布局时序）时，
+// roi_visible_range 必须钳制索引，避免 matched[start..end] 切片越界 panic。
+#[gpui_kit::test]
+fn roi_list_virtualization_clamps_offset_beyond_shrunk_content(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup_sidebar(cx, true);
+    cx.update_window(handle, |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            let struct_uid = view.rois[0].id.struct_uid.clone();
+            for number in 1000..1040 {
+                view.rois.push(RoiView {
+                    id: RoiId {
+                        struct_uid: struct_uid.clone(),
+                        number,
+                    },
+                    name: format!("UI-only fixture {number}"),
+                    color: [120, 160, 200],
+                    visible: [false; 3],
+                    dvh_selected: false,
+                    picker: None,
+                });
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        // 先深滚到底，再过滤收缩列表：旧偏移随之超出新内容高度。
+        window.scroll(
+            "roi-rows",
+            ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+            cx,
+        );
+        window.render_frame(cx);
+        desktop.update(cx, |view, cx| {
+            view.roi_explorer.query = "UI-only fixture 1005".into();
+            cx.notify();
+        });
+        // 修复前此处 matched[start..end] 越界 panic；修复后钳制索引、正常渲染。
+        window.render_frame(cx);
+        // 清除过滤后列表应恢复可渲染。
+        desktop.update(cx, |view, cx| {
+            view.roi_explorer.query = String::new();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("roi-row-list").visible());
     })
     .unwrap();
 }

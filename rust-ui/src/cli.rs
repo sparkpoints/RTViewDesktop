@@ -145,8 +145,8 @@ fn cache_repeats(value: &str) -> Option<usize> {
 pub fn help(lang: Lang) -> &'static str {
     text(
         lang,
-        "RTView-Hybrid · Rust + GPUI\n用法：rtview-desktop [--lang cn|en] [--demo | --folder <DICOM目录>]\n语言：--lang cn|en（默认读取已保存设置；正常启动后保存显式选择）\n验证：rtview-desktop [--lang cn|en] --smoke-dir <空目录>（演示、线框、DVH、统计、CSV、退出）\n缓存探测：--smoke-cache-repeats <1..100>（仅synthetic冒烟，默认关闭）\n快捷键：Cmd+O 导入，Cmd+1/2/3 切换 2D/3D/DVH，Cmd+0 重置，Cmd+Q 退出",
-        "RTView-Hybrid · Rust + GPUI\nUsage: rtview-desktop [--lang cn|en] [--demo | --folder <DICOM folder>]\nLanguage: --lang cn|en (defaults to saved settings; explicit choice is saved after startup)\nValidation: rtview-desktop [--lang cn|en] --smoke-dir <empty directory> (demo, wireframe, DVH, statistics, CSV, quit)\nCache probe: --smoke-cache-repeats <1..100> (synthetic smoke only, disabled by default)\nShortcuts: Cmd+O import, Cmd+1/2/3 switch 2D/3D/DVH, Cmd+0 reset, Cmd+Q quit",
+        "RTView Desktop\n用法：rtview-desktop [--lang cn|en] [--demo | --folder <DICOM目录>]\n语言：--lang cn|en（默认读取已保存设置；正常启动后保存显式选择）\n验证：rtview-desktop [--lang cn|en] --smoke-dir <空目录>（演示、线框、DVH、统计、CSV、退出）\n缓存探测：--smoke-cache-repeats <1..100>（仅synthetic冒烟，默认关闭）\n快捷键：Cmd+O 导入，Cmd+1/2/3 切换 2D/3D/DVH，Cmd+0 重置，Cmd+Q 退出",
+        "RTView Desktop\nUsage: rtview-desktop [--lang cn|en] [--demo | --folder <DICOM folder>]\nLanguage: --lang cn|en (defaults to saved settings; explicit choice is saved after startup)\nValidation: rtview-desktop [--lang cn|en] --smoke-dir <empty directory> (demo, wireframe, DVH, statistics, CSV, quit)\nCache probe: --smoke-cache-repeats <1..100> (synthetic smoke only, disabled by default)\nShortcuts: Cmd+O import, Cmd+1/2/3 switch 2D/3D/DVH, Cmd+0 reset, Cmd+Q quit",
     )
 }
 

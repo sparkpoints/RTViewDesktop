@@ -2972,6 +2972,32 @@ fn rt_selection_follows_dependency_chain_from_committed_uids() {
 }
 
 #[test]
+fn unselection_marks_explicit_unload_and_selection_preserves_it() {
+    let current = rtview_core::RtSelection {
+        struct_uid: Some("struct-a".into()),
+        plan_uid: Some("plan-a".into()),
+        dose_uid: Some("dose-a".into()),
+    };
+    // 取消结构：仅 struct 置空，其余保持。
+    let unselected = super::unselection_for(&current, "RTSTRUCT");
+    assert_eq!(unselected.struct_uid.as_deref(), Some(""));
+    assert_eq!(unselected.plan_uid.as_deref(), Some("plan-a"));
+    assert_eq!(unselected.dose_uid.as_deref(), Some("dose-a"));
+    // 取消后选择计划：结构保持明确不加载，不被引用链重新带出。
+    let plan = super::selection_for(&unselected, "RTPLAN", Some("plan-b".into()));
+    assert_eq!(plan.struct_uid.as_deref(), Some(""));
+    assert_eq!(plan.plan_uid.as_deref(), Some("plan-b"));
+    // 取消后选择剂量：结构保持明确不加载；计划按剂量引用链自动回退（既有语义）。
+    let dose = super::selection_for(&unselected, "RTDOSE", Some("dose-b".into()));
+    assert_eq!(dose.struct_uid.as_deref(), Some(""));
+    assert!(dose.plan_uid.is_none());
+    assert_eq!(dose.dose_uid.as_deref(), Some("dose-b"));
+    // 未取消时选择计划仍清空结构（自动回退语义不变）。
+    let plan = super::selection_for(&current, "RTPLAN", Some("plan-b".into()));
+    assert!(plan.struct_uid.is_none());
+}
+
+#[test]
 fn staged_rt_selection_never_mutates_committed_session() {
     use std::sync::{Arc, Mutex};
     let session = Arc::new(Mutex::new(StudySession::demo()));
@@ -4469,6 +4495,8 @@ fn sfrt_create_lands_generated_rois_through_task_pipeline(cx: &mut TestAppContex
                 shell: false,
             };
             view.sfrt_inputs[2].update(cx, |input, cx| input.set_value("0.5", window, cx));
+            // demo ROI 无 GTV/CTV/PTV 名称：显式指定目标（显式选择优先于靶区过滤）。
+            view.sfrt_roi = Some(view.rois[0].id.clone());
             let before = view.rois.len();
             view.create_sfrt(cx);
             assert!(view.sfrt_generating);
@@ -4521,6 +4549,8 @@ fn sfrt_cvt3d_lands_generated_roi_through_task_pipeline(cx: &mut TestAppContext)
                 spacing: 30.0,
                 clip: true,
             };
+            // demo ROI 无 GTV/CTV/PTV 名称：显式指定目标（显式选择优先于靶区过滤）。
+            view.sfrt_roi = Some(view.rois[0].id.clone());
             let before = view.rois.len();
             view.create_sfrt(cx);
             assert!(view.sfrt_generating);
@@ -4552,6 +4582,42 @@ fn sfrt_cvt3d_lands_generated_roi_through_task_pipeline(cx: &mut TestAppContext)
         assert!(window.find("sfrt-body").visible());
         assert!(window.find("sfrt-rings").visible());
     });
+}
+
+#[gpui_kit::test]
+fn sfrt_workspace_moves_sfrt_module_second_after_info(cx: &mut TestAppContext) {
+    let (handle, desktop) = setup(cx);
+    inject_demo(handle, &desktop, cx);
+    cx.update_window(handle, |_, _, cx| {
+        desktop.update(cx, |view, _| {
+            use crate::modules::Module;
+            use crate::workspace::WorkspaceTab;
+            // 默认工作区：Module::ALL 顺序。
+            assert_eq!(view.module_order()[0], Module::Plan);
+            assert_eq!(view.module_order()[1], Module::Isodose);
+            // 切换到 SFRT 工作区：SFRT 前置到第二位置（信息之后）。
+            view.workspace.tab = WorkspaceTab::Sfrt;
+            let order = view.module_order();
+            assert_eq!(order[0], Module::Plan);
+            assert_eq!(order[1], Module::Sfrt);
+            assert_eq!(order[2], Module::Isodose);
+            // 切回 2D 工作区：恢复默认顺序。
+            view.workspace.tab = WorkspaceTab::Structures;
+            assert_eq!(view.module_order()[1], Module::Isodose);
+        });
+    });
+}
+
+#[test]
+fn sfrt_target_rois_filter_limits_to_target_names() {
+    assert!(super::is_target_roi_name("GTV"));
+    assert!(super::is_target_roi_name("GTVn"));
+    assert!(super::is_target_roi_name("ctv-1"));
+    assert!(super::is_target_roi_name("PTV_70"));
+    assert!(!super::is_target_roi_name("Rectangle"));
+    assert!(!super::is_target_roi_name("Bladder"));
+    // 子串匹配（宽松语义）：GTVM 含 GTV 视为靶区类。
+    assert!(super::is_target_roi_name("GTVM"));
 }
 
 #[gpui_kit::test]

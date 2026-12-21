@@ -8,3 +8,9 @@ strip = true
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# 性能剖析专用：保留符号与调试信息供 samply 采样，发布二进制不受影响。
+[profile.release-prof]
+inherits = "release"
+debug = 2
+strip = false

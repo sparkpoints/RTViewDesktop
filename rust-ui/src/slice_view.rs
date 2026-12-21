@@ -1,7 +1,7 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn slice_canvas(&self, axis: usize, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn slice_canvas(&self, axis: usize, weak: WeakEntity<Desktop>) -> AnyElement {
         let labels = self.s();
         let status = self.slice_status[axis];
         let requested = self.requested_frames[axis].clone();
@@ -23,7 +23,6 @@ impl Desktop {
         let uploaded = self.uploaded_images.clone();
         let epoch = self.image_draw_epoch.get();
         let view = self.views[axis];
-        let weak = cx.entity().downgrade();
         #[cfg(test)]
         let fail_next_upload = self.fail_next_upload.clone();
         let base_actual = actual.clone();
@@ -343,5 +342,24 @@ impl Desktop {
             .child(wash_layer)
             .child(div().absolute().top_0().left_0().size_full().child(overlay))
             .into_any_element()
+    }
+}
+
+/// 切片画布独立子实体（方向 2）：从 Desktop 渲染中抽出的独立实体。
+/// 切片/色洗 commit 只通知本实体时，Desktop 整树（含侧栏大树）经 gpui-fast
+/// splice 从上一帧复用，避免每帧全量 flexbox 重布局；Desktop 自身变化
+/// （ROI/剂量/缩放）时，本实体经 read_with 读取过 Desktop，会自动重建。
+pub(super) struct SliceView {
+    pub(super) axis: usize,
+    pub(super) desktop: WeakEntity<Desktop>,
+}
+
+impl Render for SliceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let axis = self.axis;
+        let desktop = self.desktop.clone();
+        self.desktop
+            .read_with(cx, move |d, _app| d.slice_canvas(axis, desktop))
+            .unwrap_or_else(|_| div().into_any_element())
     }
 }

@@ -34,7 +34,9 @@ fn select(selection: RtSelection) -> Result<(String, String, String), CoreError>
     Ok((
         dose.map(|object| object.uid.clone()).unwrap_or_default(),
         plan.map(|object| object.uid.clone()).unwrap_or_default(),
-        structure.map(|object| object.uid.clone()).unwrap_or_default(),
+        structure
+            .map(|object| object.uid.clone())
+            .unwrap_or_default(),
     ))
 }
 
@@ -100,5 +102,48 @@ fn no_dose_selects_default_plan() {
         })
         .unwrap(),
         (String::new(), "p1".into(), "s1".into())
+    );
+}
+
+#[test]
+fn empty_uid_means_explicit_unload_for_every_modality() {
+    // 取消剂量：计划与结构回退到首个可用对象（无引用链可跟随）。
+    assert_eq!(
+        select(RtSelection {
+            dose_uid: Some(String::new()),
+            ..Default::default()
+        })
+        .unwrap(),
+        (String::new(), "p1".into(), "s1".into())
+    );
+    // 取消计划：剂量仍显式选择；结构无计划引用可跟随，回退首个结构。
+    assert_eq!(
+        select(RtSelection {
+            dose_uid: Some("d1".into()),
+            plan_uid: Some(String::new()),
+            ..Default::default()
+        })
+        .unwrap(),
+        ("d1".into(), String::new(), "s1".into())
+    );
+    // 取消结构：计划显式选择，结构不回退；剂量无计划引用可跟随，回退首个剂量。
+    assert_eq!(
+        select(RtSelection {
+            plan_uid: Some("p1".into()),
+            struct_uid: Some(String::new()),
+            ..Default::default()
+        })
+        .unwrap(),
+        ("d1".into(), "p1".into(), String::new())
+    );
+    // 三者全部取消。
+    assert_eq!(
+        select(RtSelection {
+            dose_uid: Some(String::new()),
+            plan_uid: Some(String::new()),
+            struct_uid: Some(String::new()),
+        })
+        .unwrap(),
+        (String::new(), String::new(), String::new())
     );
 }

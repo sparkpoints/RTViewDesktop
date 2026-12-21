@@ -84,6 +84,18 @@ fn sfrt_lattice(pattern: LatticePattern) -> SfRtAlgorithm {
     }
 }
 
+/// SFRT 目标 ROI 判定：名称含 GTV/CTV/PTV（不区分大小写）的靶区类结构。
+fn is_target_roi_name(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    upper.contains("GTV") || upper.contains("CTV") || upper.contains("PTV")
+}
+
+/// ROI 列表虚拟化：固定行高、滚动区最大高度与上下 overscan 行数。
+/// 行数超出视口时只渲染可见窗口，避免结构变化时全量大树重布局。
+const ROI_ROW_H: Pixels = px(34.);
+const ROI_LIST_MAX_H: Pixels = px(420.);
+const ROI_OVERSCAN: usize = 4;
+
 /// 树当前选中目标的类型；右侧「信息」面板据此动态显示关键内容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SelectedTreeTarget {
@@ -788,6 +800,11 @@ pub struct Desktop {
     dose_stack: Entity<ResizableState>,
     analysis_split: Entity<ResizableState>,
     stats_scroll: ScrollHandle,
+    /// ROI 列表滚动区（虚拟化：仅渲染可见行）。
+    roi_scroll: ScrollHandle,
+    /// UI 元素树规模快照（ROI 总数/已渲染、数据树节点数）；仅性能诊断，纯数字。
+    last_tree_metrics: Option<(usize, usize, usize)>,
+    tree_metrics_enabled: bool,
     dvh_selected_first: bool,
     dvh_name_sort: DvhNameSort,
     analysis_wide: Rc<Cell<bool>>,
@@ -803,6 +820,9 @@ pub struct Desktop {
     voxel: [usize; 3],
     slice_sliders: [Entity<SliderState>; 3],
     views: [ViewTransform; 3],
+    /// 切片画布独立子实体（方向 2）：切片/色洗 commit 只通知它们，
+    /// Desktop 主树经 splice 从上一帧复用，避免全树重布局。
+    slice_views: [Entity<slice_view::SliceView>; 3],
     frames: [Option<Arc<SliceFrame>>; 3],
     requested_frames: [Option<ImageKey>; 3],
     slice_status: [SliceStatus; 3],
@@ -896,15 +916,22 @@ fn same_session_store(
 
 fn selection_for(current: &RtSelection, modality: &str, uid: Option<String>) -> RtSelection {
     let mut next = current.clone();
+    // 已明确取消（Some("")）的字段在选择其他对象时保持不变，避免引用链重新带出。
     match modality {
         "RTSTRUCT" => next.struct_uid = uid,
         "RTPLAN" => {
-            next.struct_uid = None;
+            if next.struct_uid.as_deref() != Some("") {
+                next.struct_uid = None;
+            }
             next.plan_uid = uid;
         }
         "RTDOSE" => {
-            next.struct_uid = None;
-            next.plan_uid = None;
+            if next.struct_uid.as_deref() != Some("") {
+                next.struct_uid = None;
+            }
+            if next.plan_uid.as_deref() != Some("") {
+                next.plan_uid = None;
+            }
             next.dose_uid = uid;
         }
         _ => {}
@@ -912,8 +939,21 @@ fn selection_for(current: &RtSelection, modality: &str, uid: Option<String>) -> 
     next
 }
 
+/// 取消选择：对应字段置为 Some("")（明确不加载），其余保持当前选择。
+fn unselection_for(current: &RtSelection, modality: &str) -> RtSelection {
+    let mut next = current.clone();
+    match modality {
+        "RTSTRUCT" => next.struct_uid = Some(String::new()),
+        "RTPLAN" => next.plan_uid = Some(String::new()),
+        "RTDOSE" => next.dose_uid = Some(String::new()),
+        _ => {}
+    }
+    next
+}
+
 fn resolved_selection(data: &DicomData, dose_disabled: bool) -> RtSelection {
-    let uid = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+    // 快照空 uid 表示该对象当前明确不加载（取消选择），保留 Some("") 语义。
+    let uid = |value: &str| Some(value.to_owned());
     RtSelection {
         struct_uid: uid(&data.struct_uid),
         plan_uid: uid(&data.plan_uid),
@@ -1303,6 +1343,15 @@ impl Desktop {
         });
         let slice_sliders = std::array::from_fn(|_| cx.new(|_| SliderState::new().max(0.)));
         let wash_slider = cx.new(|_| SliderState::new().max(100.));
+        // 方向 2：切片画布子实体。先取 Desktop 自身弱句柄（insert 后可解析），再创建三个子实体。
+        let desktop_weak = cx.weak_entity();
+        let slice_views = std::array::from_fn(|axis| {
+            let desktop_weak = desktop_weak.clone();
+            cx.new(|_| slice_view::SliceView {
+                axis,
+                desktop: desktop_weak,
+            })
+        });
         let mut subscriptions = Vec::new();
         subscriptions.push(
             cx.subscribe(&wash_slider, |this, _, event: &SliderEvent, cx| {
@@ -1436,6 +1485,9 @@ impl Desktop {
             dose_stack: cx.new(|_| ResizableState::default()),
             analysis_split: cx.new(|_| ResizableState::default()),
             stats_scroll: ScrollHandle::new(),
+            roi_scroll: ScrollHandle::new(),
+            last_tree_metrics: None,
+            tree_metrics_enabled: std::env::var_os("RTVIEW_TREE_METRICS").is_some(),
             dvh_selected_first: false,
             dvh_name_sort: DvhNameSort::default(),
             analysis_wide: Rc::new(Cell::new(false)),
@@ -1451,6 +1503,7 @@ impl Desktop {
             voxel: [0; 3],
             slice_sliders,
             views: std::array::from_fn(|_| ViewTransform::new([0.; 4], 1., 1., 1., [0.; 2])),
+            slice_views,
             frames: std::array::from_fn(|_| None),
             requested_frames: std::array::from_fn(|_| None),
             slice_status: [SliceStatus::Idle; 3],
@@ -1647,6 +1700,28 @@ impl Desktop {
         cx.notify();
     }
 
+    /// 取消选择：对应 RT 对象从工作区移除（明确不加载），其余对象保持当前选择。
+    fn unselect_rt(&mut self, modality: &str, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let selection = unselection_for(&self.selection, modality);
+        self.invalidate(false);
+        self.loading = true;
+        self.status = "正在取消 RT 对象（复用影像体积）…".into();
+        let ticket = self.requests.start(0);
+        let tx = self.tx.clone();
+        self.submit_task(TaskKind::Load, ticket.clone(), move || {
+            let result = selected_study(&session, &selection, &ticket.cancel);
+            ticket.trace.mark(Stage::ComputeDone);
+            send_result(&tx, Event::Loaded(ticket, result));
+        });
+        cx.notify();
+    }
+
     fn submit_task(
         &mut self,
         kind: TaskKind,
@@ -1769,6 +1844,8 @@ impl Desktop {
             ),
         };
         let mut suppress_curve_notify = false;
+        // 方向 2：Slice/Wash 事件改为只通知对应画布子实体；None 表示仍通知 Desktop。
+        let mut slice_view_notify: Option<usize> = None;
         match event {
             Event::ExportRecovered(_, result) => {
                 self.exporting = false;
@@ -1821,6 +1898,7 @@ impl Desktop {
             Event::Slice(axis, ticket, result, millis)
                 if self.requests.is_current(axis + 1, &ticket) =>
             {
+                slice_view_notify = Some(axis);
                 match result {
                     Ok(frame) => {
                         self.frames[axis] = Some(frame);
@@ -1842,6 +1920,7 @@ impl Desktop {
                 }
             }
             Event::Wash(axis, ticket, result) if self.requests.is_current(axis + 7, &ticket) => {
+                slice_view_notify = Some(axis);
                 match result {
                     Ok(frame) if self.requested_washes[axis].as_ref() == Some(&frame.key) => {
                         self.wash_frames[axis] = Some(frame);
@@ -1956,7 +2035,14 @@ impl Desktop {
         if suppress_curve_notify {
             return;
         }
-        cx.notify();
+        // 方向 2：切片/色洗 commit 只通知对应画布子实体；Desktop 不重渲染，
+        // 整树（含侧栏）经 splice 从上一帧复用。其余事件仍通知 Desktop。
+        match slice_view_notify {
+            Some(axis) => {
+                self.slice_views[axis].update(cx, |_, cx| cx.notify());
+            }
+            None => cx.notify(),
+        }
     }
 
     fn sync_viewer_demand(&mut self, compact: bool) {
@@ -3837,7 +3923,7 @@ impl Desktop {
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .child(self.slice_canvas(axis, cx)),
+                    .child(self.slice_views[axis].clone()),
             )
             .into_any_element()
     }
@@ -3886,9 +3972,10 @@ impl Desktop {
             Some(roi) => format!("{} #{}", roi.name, roi.id.number),
             None => labels.text("未选择").to_string(),
         };
+        // 目标 ROI 限定为 GTV/CTV/PTV 靶区类结构；无候选时提示。
         let choices: Vec<(RoiId, String)> = self
-            .rois
-            .iter()
+            .sfrt_target_rois()
+            .into_iter()
             .map(|roi| (roi.id.clone(), format!("{} #{}", roi.name, roi.id.number)))
             .collect();
         let algo_owner = cx.entity().downgrade();
@@ -3899,10 +3986,17 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().child(labels.text("目标 ROI")))
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .text_sm()
+                            .text_right()
+                            .flex_none()
+                            .child(labels.text("目标 ROI")),
+                    )
                     .child(
                         button("sfrt-target", format!("{target_label} ▾"), false)
-                            .w_full()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .disabled(!interactive)
@@ -3933,10 +4027,17 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().child(labels.text("算法")))
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .text_sm()
+                            .text_right()
+                            .flex_none()
+                            .child(labels.text("算法")),
+                    )
                     .child(
                         button("sfrt-algorithm", format!("{current_algo} ▾"), false)
-                            .w_full()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .disabled(!interactive)
@@ -3997,8 +4098,8 @@ impl Desktop {
                             }),
                     ),
             );
-        // 参数与开关网格（按算法显示对应项，紧凑换行排布）。
-        let mut controls = div().flex().flex_wrap().items_center().gap_x_4().gap_y_2();
+        // 参数区：每行一个参数单元（标签固定宽右对齐），开关组独立一行，整齐垂直排布。
+        let mut controls = div().flex().flex_col().gap_1();
         match &self.sfrt_algorithm {
             SfRtAlgorithm::Lattice { .. } => {
                 controls = controls
@@ -4039,10 +4140,17 @@ impl Desktop {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(div().text_sm().child(labels.text("模式")))
+                            .child(
+                                div()
+                                    .w(px(72.))
+                                    .text_sm()
+                                    .text_right()
+                                    .flex_none()
+                                    .child(labels.text("模式")),
+                            )
                             .child(
                                 button("sfrt-scart-mode", format!("{mode_label} ▾"), false)
-                                    .w(px(110.))
+                                    .w(px(130.))
                                     .disabled(!interactive)
                                     .dropdown_menu(move |menu, _, _| {
                                         let mut menu = menu;
@@ -4074,18 +4182,31 @@ impl Desktop {
                             ),
                     )
                     .child(
-                        button(
-                            "sfrt-shell",
-                            format!("低剂量壳 · {}", if shell { "开" } else { "关" }),
-                            shell,
-                        )
-                        .disabled(!interactive)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let SfRtAlgorithm::Scart { shell, .. } = &mut this.sfrt_algorithm {
-                                *shell = !*shell;
-                            }
-                            cx.notify();
-                        })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w(px(72.))
+                                    .text_sm()
+                                    .text_right()
+                                    .flex_none()
+                                    .child(labels.text("低剂量壳")),
+                            )
+                            .child(
+                                button("sfrt-shell", if shell { "开" } else { "关" }, shell)
+                                    .w(px(130.))
+                                    .disabled(!interactive)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let SfRtAlgorithm::Scart { shell, .. } =
+                                            &mut this.sfrt_algorithm
+                                        {
+                                            *shell = !*shell;
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
                     );
             }
             SfRtAlgorithm::TomoDisk { .. } => {
@@ -4217,7 +4338,7 @@ impl Desktop {
         }
     }
 
-    /// 单个 SFRT 参数输入单元：标签 + 输入框 + 单位（紧凑布局，供换行网格使用）。
+    /// 单个 SFRT 参数输入单元：标签固定宽右对齐 + 输入框 + 单位固定宽，网格对齐。
     fn sfrt_param_cell(
         &self,
         index: usize,
@@ -4230,14 +4351,28 @@ impl Desktop {
             .flex()
             .items_center()
             .gap_1()
-            .child(div().text_sm().child(labels.text(name)))
+            .child(
+                div()
+                    .w(px(72.))
+                    .text_sm()
+                    .text_right()
+                    .flex_none()
+                    .child(labels.text(name)),
+            )
             .child(
                 Input::new(&self.sfrt_inputs[index])
                     .small()
                     .w(px(64.))
                     .disabled(disabled),
             )
-            .child(div().text_xs().text_color(rgb(0x6b7a8a)).child(unit))
+            .child(
+                div()
+                    .w(px(56.))
+                    .text_xs()
+                    .text_color(rgb(0x6b7a8a))
+                    .flex_none()
+                    .child(unit),
+            )
     }
 
     /// 球类算法（Lattice/CVT3D/NACVT/SFRTO）共用开关组：裁剪至 ROI / body 环 / 等值环 + 环距离输入。
@@ -4250,42 +4385,85 @@ impl Desktop {
             | SfRtAlgorithm::Sfrto { clip } => *clip,
             _ => false,
         };
-        let mut controls = div()
+        // 开关组：标签固定宽右对齐 + 开关按钮，紧凑垂直排布（与参数单元对齐）。
+        let mut controls = div().flex().flex_col().gap_1();
+        controls = controls
             .child(
-                button(
-                    "sfrt-clip",
-                    format!("裁剪至 ROI · {}", if clip { "开" } else { "关" }),
-                    clip,
-                )
-                .disabled(!interactive)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.sfrt_toggle_clip();
-                    cx.notify();
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .text_sm()
+                            .text_right()
+                            .flex_none()
+                            .child(self.s().text("裁剪至 ROI")),
+                    )
+                    .child(
+                        button("sfrt-clip", if clip { "开" } else { "关" }, clip)
+                            .w(px(130.))
+                            .disabled(!interactive)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sfrt_toggle_clip();
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
-                button(
-                    "sfrt-body",
-                    format!("body 环 · {}", if self.sfrt_body { "开" } else { "关" }),
-                    self.sfrt_body,
-                )
-                .disabled(!interactive)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.sfrt_body = !this.sfrt_body;
-                    cx.notify();
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .text_sm()
+                            .text_right()
+                            .flex_none()
+                            .child(self.s().text("body 环")),
+                    )
+                    .child(
+                        button(
+                            "sfrt-body",
+                            if self.sfrt_body { "开" } else { "关" },
+                            self.sfrt_body,
+                        )
+                        .w(px(130.))
+                        .disabled(!interactive)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sfrt_body = !this.sfrt_body;
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
-                button(
-                    "sfrt-rings",
-                    format!("等值环 · {}", if self.sfrt_rings { "开" } else { "关" }),
-                    self.sfrt_rings,
-                )
-                .disabled(!interactive)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.sfrt_rings = !this.sfrt_rings;
-                    cx.notify();
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .text_sm()
+                            .text_right()
+                            .flex_none()
+                            .child(self.s().text("等值环")),
+                    )
+                    .child(
+                        button(
+                            "sfrt-rings",
+                            if self.sfrt_rings { "开" } else { "关" },
+                            self.sfrt_rings,
+                        )
+                        .w(px(130.))
+                        .disabled(!interactive)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sfrt_rings = !this.sfrt_rings;
+                            cx.notify();
+                        })),
+                    ),
             );
         // 环距离（逗号分隔正数，mm）：仅等值环开启时显示。
         if self.sfrt_rings {
@@ -4305,7 +4483,15 @@ impl Desktop {
         }
     }
 
-    /// SFRT 目标 ROI：显式选择优先，其次树当前选择，最后首个 ROI。
+    /// SFRT 目标 ROI 候选：名称含 GTV/CTV/PTV（不区分大小写）的靶区类结构。
+    fn sfrt_target_rois(&self) -> Vec<&RoiView> {
+        self.rois
+            .iter()
+            .filter(|roi| is_target_roi_name(&roi.name))
+            .collect()
+    }
+
+    /// SFRT 目标 ROI：显式选择优先，其次树当前选择，最后靶区类候选首个。
     fn sfrt_target(&self) -> Option<&RoiView> {
         self.sfrt_roi
             .as_ref()
@@ -4315,7 +4501,7 @@ impl Desktop {
                     .as_ref()
                     .and_then(|id| self.rois.iter().find(|roi| roi.id == *id))
             })
-            .or_else(|| self.rois.first())
+            .or_else(|| self.sfrt_target_rois().first().copied())
     }
 
     /// 读取并校验 SFRT 参数输入；失败时写状态栏并返回 None。
@@ -5776,7 +5962,25 @@ impl Desktop {
             .into_any_element()
     }
 
-    /// 右侧模块面板：按 `Module::ALL` 顺序的可折叠区段；启停在视图→模块菜单，展开状态持久化。
+    /// 右侧模块面板顺序：SFRT 工作区时 SFRT 前置到「信息」之后（第二位置），
+    /// 其余工作区保持 `Module::ALL` 默认顺序。
+    fn module_order(&self) -> [Module; 7] {
+        if self.workspace.tab == WorkspaceTab::Sfrt {
+            [
+                Module::Plan,
+                Module::Sfrt,
+                Module::Isodose,
+                Module::Window,
+                Module::Dvh,
+                Module::Wash,
+                Module::Spatial,
+            ]
+        } else {
+            Module::ALL
+        }
+    }
+
+    /// 右侧模块面板：按模块顺序渲染可折叠区段；启停在视图→模块菜单，展开状态持久化。
     fn module_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         // 宽度由外层容器（可拖拽分组或紧凑模式包装）提供。
         let mut panel = div()
@@ -5811,7 +6015,7 @@ impl Desktop {
                         ),
                     ),
             );
-        for module in Module::ALL {
+        for module in self.module_order() {
             if !self.module_prefs.is_enabled(module) {
                 continue;
             }
@@ -6766,16 +6970,20 @@ impl Desktop {
         }
         #[cfg(test)]
         let row = row.test_support();
+        // 仅已加载对象行/已加载结构容器展开附加信息区；分组只渲染子节点。
+        let show_expand = !collapsed && expandable && (node.object.is_some() || node.loaded_struct);
+        let has_children = !collapsed && !node.children.is_empty();
+        // 叶子行无展开区且无子节点：直接返回行，省去一层 flex_col 包裹（减少 taffy 节点）。
+        if !show_expand && !has_children {
+            return row.into_any_element();
+        }
         let mut column = div().flex().flex_col().gap_1();
         column = column.child(row.into_any_element());
-        if !collapsed {
-            // 仅已加载对象行/已加载结构容器展开附加信息区；分组只渲染子节点。
-            if expandable && (node.object.is_some() || node.loaded_struct) {
-                column = column.child(self.tree_expand_area(node, cx));
-            }
-            for child in &node.children {
-                column = column.child(self.tree_node(child, depth + 1, related, cx));
-            }
+        if show_expand {
+            column = column.child(self.tree_expand_area(node, cx));
+        }
+        for child in &node.children {
+            column = column.child(self.tree_node(child, depth + 1, related, cx));
         }
         column.into_any_element()
     }
@@ -6994,7 +7202,11 @@ impl Desktop {
                     return;
                 }
                 let _ = owner.update(cx, |this, cx| {
-                    this.select_rt(&modality, Some(uid.clone()), cx);
+                    if this.object_loaded_uid(&modality, &uid) {
+                        this.unselect_rt(&modality, cx);
+                    } else {
+                        this.select_rt(&modality, Some(uid.clone()), cx);
+                    }
                 });
             })
     }
@@ -7011,6 +7223,18 @@ impl Desktop {
                 "RTPLAN" => data.plan_uid == object.uid,
                 _ => data.dose_uid == object.uid,
             })
+    }
+
+    /// 按 modality + uid 判断对象是否为当前加载目标（供复选框闭包使用）。
+    fn object_loaded_uid(&self, modality: &str, uid: &str) -> bool {
+        if uid.is_empty() {
+            return false;
+        }
+        self.data.as_ref().is_some_and(|data| match modality {
+            "RTSTRUCT" => data.struct_uid == uid,
+            "RTPLAN" => data.plan_uid == uid,
+            _ => data.dose_uid == uid,
+        })
     }
 
     /// 节点是否可展开：仅 RS 相关行（已加载结构容器或已加载 RTSTRUCT）；
@@ -7425,9 +7649,14 @@ impl Desktop {
         let headers = headers.test_support();
         let rows = div()
             .id("roi-rows")
+            .max_h(ROI_LIST_MAX_H)
+            .overflow_y_scroll()
+            .track_scroll(&self.roi_scroll)
+            // 阻断 gpui bubble 滚动穿透：滚轮落在 ROI 列表时仅内部滚动，
+            // 不带动外层 sidebar 同步滚动（否则固定表头会随外层位移）。
+            .occlude()
             .flex()
             .flex_col()
-            .gap_2()
             .child(self.roi_rows(cx));
         let rows = rows.flex_shrink_0();
         #[cfg(test)]
@@ -7448,25 +7677,29 @@ impl Desktop {
 
     fn roi_rows(&self, cx: &mut Context<Self>) -> AnyElement {
         let labels = self.roi_labels();
-        let mut sidebar = div()
-            .id("roi-row-list")
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .gap_2();
-        if !self
-            .rois
-            .iter()
-            .any(|roi| self.roi_explorer.matches(&roi.id, &roi.name))
-        {
-            sidebar = sidebar.child(self.s().text("无匹配 ROI"));
-        }
-        for (i, roi) in self
+        // 虚拟化：收集匹配过滤条件的行，仅渲染可见窗口（含 overscan），
+        // 上下用占位 spacer 补足总滚动高度，保持滚动条与偏移语义不变。
+        let matched: Vec<(usize, &RoiView)> = self
             .rois
             .iter()
             .enumerate()
             .filter(|(_, roi)| self.roi_explorer.matches(&roi.id, &roi.name))
-        {
+            .collect();
+        let total = matched.len();
+        let (start, end) = self.roi_visible_range(total);
+        let mut sidebar = div().id("roi-row-list").flex().flex_col().flex_shrink_0();
+        if total == 0 {
+            sidebar = sidebar.child(self.s().text("无匹配 ROI"));
+        }
+        if start > 0 {
+            sidebar = sidebar.child(
+                div()
+                    .id("roi-spacer-top")
+                    .flex_shrink_0()
+                    .h(ROI_ROW_H * (start as f32)),
+            );
+        }
+        for &(i, roi) in &matched[start..end] {
             let id = roi.id.clone();
             let selected = self.selected_roi.as_ref() == Some(&roi.id);
             let [r, g, b] = roi.color;
@@ -7544,8 +7777,9 @@ impl Desktop {
                 .id(ElementId::Name(format!("roi-row-{i}").into()))
                 .flex()
                 .flex_col()
+                .justify_center()
+                .h(ROI_ROW_H)
                 .flex_shrink_0()
-                .gap_1()
                 .child(cells);
             if selected {
                 row = row.bg(rgb(0x243d5a));
@@ -7670,9 +7904,54 @@ impl Desktop {
                 menu
             }));
         }
+        if end < total {
+            sidebar = sidebar.child(
+                div()
+                    .id("roi-spacer-bottom")
+                    .flex_shrink_0()
+                    .h(ROI_ROW_H * ((total - end) as f32)),
+            );
+        }
         #[cfg(test)]
         let sidebar = sidebar.test_support();
         sidebar.into_any_element()
+    }
+
+    /// ROI 列表可见窗口 [start, end)；视口尚未布局时按最大高度估计（冷启动自愈）。
+    fn roi_visible_range(&self, total: usize) -> (usize, usize) {
+        if total == 0 {
+            return (0, 0);
+        }
+        let viewport_h = {
+            let h = self.roi_scroll.bounds().size.height;
+            if h > px(0.) { h } else { ROI_LIST_MAX_H }
+        };
+        let scrolled = (-self.roi_scroll.offset().y).max(px(0.));
+        let first = (scrolled / ROI_ROW_H).floor().max(0.) as usize;
+        let in_view = (viewport_h / ROI_ROW_H).ceil() as usize;
+        // 滚动偏移可能瞬间超出内容高度（惯性滚动、过滤后列表收缩、布局时序），
+        // 钳制索引到 [0, total] 避免切片越界；偏移由 gpui 在下一帧重新钳制后自愈。
+        let start = first.saturating_sub(ROI_OVERSCAN).min(total);
+        let end = (first + in_view + ROI_OVERSCAN).min(total).max(start);
+        (start, end)
+    }
+
+    /// UI 元素树规模快照：(ROI 总数, 当前可见窗口渲染的 ROI 数, 数据树节点数)。
+    /// 仅数字、不含患者内容；供 RTVIEW_TREE_METRICS 诊断使用。
+    fn ui_tree_metrics(&self) -> (usize, usize, usize) {
+        let matched = self
+            .rois
+            .iter()
+            .filter(|roi| self.roi_explorer.matches(&roi.id, &roi.name))
+            .count();
+        let (_, rendered) = self.roi_visible_range(matched);
+        let tree_nodes = self
+            .tree_model
+            .nodes(&self.objects, self.data.as_deref(), self.lang)
+            .iter()
+            .map(count_tree_nodes)
+            .sum();
+        (self.rois.len(), rendered, tree_nodes)
     }
 
     fn dose_checkbox(
@@ -7746,6 +8025,11 @@ impl Desktop {
     }
 }
 
+/// 递归统计数据树节点数（含自身）；仅供 ui_tree_metrics 规模诊断。
+fn count_tree_nodes(node: &crate::display_tree::DisplayNode) -> usize {
+    1 + node.children.iter().map(count_tree_nodes).sum::<usize>()
+}
+
 fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, selected: bool) -> Button {
     let mut btn = Button::new(ElementId::Name(id.into()))
         .label(label)
@@ -7776,6 +8060,16 @@ fn toolbar_group(id: &'static str) -> impl IntoElement + ParentElement {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.tree_metrics_enabled {
+            let metrics = self.ui_tree_metrics();
+            if self.last_tree_metrics != Some(metrics) {
+                self.last_tree_metrics = Some(metrics);
+                eprintln!(
+                    "RTVIEW_TREE rois={} rendered={} tree_nodes={}",
+                    metrics.0, metrics.1, metrics.2
+                );
+            }
+        }
         let compact = WorkspaceState::is_compact(window.viewport_size().width.into());
         let pending = self.requests.has_pending();
         let resized = self.compact_layout != compact;

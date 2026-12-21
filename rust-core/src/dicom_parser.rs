@@ -59,6 +59,72 @@ pub struct RoiContour {
     pub points: Vec<f32>, // [x0, y0, z0, x1, y1, z1, ...]
 }
 
+/// 单条轮廓在 CT 体素坐标系下的包围盒（c/r/s 三轴）。
+/// 用于 compute_slice 按层快速跳过必然不匹配的轮廓；由解析阶段一次性构建。
+/// 构建公式与 slice.rs 的 world_to_ct 完全一致；NaN 点被 min/max 忽略。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContourZBounds {
+    pub c: (f64, f64),
+    pub r: (f64, f64),
+    pub s: (f64, f64),
+}
+
+/// 构建与 DicomRoi.contours 平行的包围盒索引（per-ROI → per-contour）。
+/// 与 DicomData 其他字段同批构建；长度不一致时 compute_slice 自动回退暴力扫描。
+pub(crate) fn build_roi_contour_z_bounds(
+    origin: (f64, f64, f64),
+    spacing: (f64, f64, f64),
+    row_dir: (f64, f64, f64),
+    col_dir: (f64, f64, f64),
+    rois: &[DicomRoi],
+) -> Arc<Vec<Vec<ContourZBounds>>> {
+    let slice_dir = (
+        row_dir.1 * col_dir.2 - row_dir.2 * col_dir.1,
+        row_dir.2 * col_dir.0 - row_dir.0 * col_dir.2,
+        row_dir.0 * col_dir.1 - row_dir.1 * col_dir.0,
+    );
+    // 空集边界：min/max 收敛到真实极值；若全 NaN 点保持空集，compute_slice 会安全跳过。
+    let empty = (f64::INFINITY, f64::NEG_INFINITY);
+    // 畸形轮廓（点不足或非法）哨兵：永不跳过，点循环照常处理。
+    let sentinel = (-f64::INFINITY, f64::INFINITY);
+    let rois = rois
+        .iter()
+        .map(|roi| {
+            roi.contours
+                .iter()
+                .map(|contour| {
+                    if contour.points.len() < 3 || contour.points.len() % 3 != 0 {
+                        return ContourZBounds {
+                            c: sentinel,
+                            r: sentinel,
+                            s: sentinel,
+                        };
+                    }
+                    let mut c = empty;
+                    let mut r = empty;
+                    let mut s = empty;
+                    let mut i = 0;
+                    while i < contour.points.len() {
+                        let vx = contour.points[i] as f64 - origin.0;
+                        let vy = contour.points[i + 1] as f64 - origin.1;
+                        let vz = contour.points[i + 2] as f64 - origin.2;
+                        let cv = (vx * row_dir.0 + vy * row_dir.1 + vz * row_dir.2) / spacing.0;
+                        let rv = (vx * col_dir.0 + vy * col_dir.1 + vz * col_dir.2) / spacing.1;
+                        let sv =
+                            (vx * slice_dir.0 + vy * slice_dir.1 + vz * slice_dir.2) / spacing.2;
+                        c = (c.0.min(cv), c.1.max(cv));
+                        r = (r.0.min(rv), r.1.max(rv));
+                        s = (s.0.min(sv), s.1.max(sv));
+                        i += 3;
+                    }
+                    ContourZBounds { c, r, s }
+                })
+                .collect()
+        })
+        .collect();
+    Arc::new(rois)
+}
+
 #[derive(Clone, Debug)]
 pub struct DicomRoi {
     pub name: String,
@@ -86,7 +152,7 @@ pub struct RtObjectInfo {
 }
 
 /// 选择的目标 RT 对象：None 按 DOSE→PLAN→STRUCT 引用链跟随，否则回退默认项。
-/// 仅 dose_uid 的 Some(空串) 表示明确不加载；PLAN/STRUCT 的空串等同自动选择。
+/// 任一字段 Some(空串) 表示明确不加载该对象（取消选择）；None/空串回退引用链。
 #[derive(Clone, Debug, Default)]
 pub struct RtSelection {
     pub struct_uid: Option<String>,
@@ -104,6 +170,8 @@ pub struct DicomData {
     pub height: usize,
     pub pixel_data: Arc<Array3<i16>>, // HU values
     pub rois: Arc<Vec<DicomRoi>>,
+    /// 与 rois/contours 平行的轮廓包围盒索引；空（demo/synth）时 compute_slice 回退暴力扫描。
+    pub(crate) roi_contour_z: Arc<Vec<Vec<ContourZBounds>>>,
     pub dose_grid: Option<Arc<Array3<f32>>>, // Dose in Gy
     pub(crate) dose_maximum: Arc<Mutex<DoseMaximum>>,
     pub total_dose: f32,                // Used for percentage calculation
@@ -998,28 +1066,39 @@ pub(crate) fn select_rt_objects<'a>(
             "RT 对象缺少有效或唯一的 SOPInstanceUID。".into(),
         ));
     }
+    // Some("") 表示明确不加载（取消选择）；None/空串回退引用链自动选择。
     let dose = match selection.dose_uid.as_deref() {
         Some("") => None,
         _ => pick_rt(objects, "RTDOSE", &selection.dose_uid)?,
     };
-    let plan_want = selection
-        .plan_uid
-        .clone()
-        .filter(|uid| !uid.is_empty())
-        .or_else(|| {
-            dose.map(|dose| dose.ref_plan_uid.clone())
+    let plan = match selection.plan_uid.as_deref() {
+        Some("") => None,
+        _ => {
+            let plan_want = selection
+                .plan_uid
+                .clone()
                 .filter(|uid| !uid.is_empty())
-        });
-    let plan = pick_rt(objects, "RTPLAN", &plan_want)?;
-    let struct_want = selection
-        .struct_uid
-        .clone()
-        .filter(|uid| !uid.is_empty())
-        .or_else(|| {
-            plan.map(|plan| plan.ref_struct_uid.clone())
+                .or_else(|| {
+                    dose.map(|dose| dose.ref_plan_uid.clone())
+                        .filter(|uid| !uid.is_empty())
+                });
+            pick_rt(objects, "RTPLAN", &plan_want)?
+        }
+    };
+    let structure = match selection.struct_uid.as_deref() {
+        Some("") => None,
+        _ => {
+            let struct_want = selection
+                .struct_uid
+                .clone()
                 .filter(|uid| !uid.is_empty())
-        });
-    let structure = pick_rt(objects, "RTSTRUCT", &struct_want)?;
+                .or_else(|| {
+                    plan.map(|plan| plan.ref_struct_uid.clone())
+                        .filter(|uid| !uid.is_empty())
+                });
+            pick_rt(objects, "RTSTRUCT", &struct_want)?
+        }
+    };
     Ok((dose, plan, structure))
 }
 
@@ -1989,6 +2068,9 @@ impl DicomParser {
         timing.lap("rtdose");
         timing.total();
         check_cancel(cancel)?;
+        // 构建与 rois 平行的轮廓包围盒索引，供 compute_slice 按层跳过轮廓。
+        let roi_contour_z =
+            build_roi_contour_z_bounds(origin, pixel_spacing, row_dir, col_dir, rois.as_ref());
         // 排序后构建 RTSTRUCT 写回所需的 study UID 与 z 升序 SOP 列表。
         let (study_instance_uid, sop_instance_uids_ordered) = if let Some((previous, _)) = cached {
             (
@@ -2014,6 +2096,7 @@ impl DicomParser {
                 height: rows,
                 pixel_data: volume,
                 rois,
+                roi_contour_z,
                 dose_grid,
                 dose_maximum: Default::default(),
                 total_dose,

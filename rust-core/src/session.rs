@@ -440,6 +440,8 @@ impl StudySession {
                         .collect(),
                 },
             ]),
+            // 空索引：demo 走暴力扫描路径，行为与旧版一致。
+            roi_contour_z: Arc::new(Vec::new()),
             dose_grid: Some(Arc::new(dose)),
             dose_maximum: Default::default(),
             total_dose: 34.0,

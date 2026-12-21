@@ -22,3 +22,9 @@ pub mod workspace;
 
 #[cfg(feature = "metal-poc")]
 pub mod metal_poc;
+
+#[cfg(feature = "wgpu-poc")]
+pub mod wgpu_poc;
+
+#[cfg(all(feature = "surface-poc", target_os = "macos"))]
+pub mod surface;
