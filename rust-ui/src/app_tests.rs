@@ -4577,9 +4577,8 @@ fn sfrt_cvt3d_lands_generated_roi_through_task_pipeline(cx: &mut TestAppContext)
             assert_eq!(view.sfrt_roi_ids.len(), 1);
         });
         window.render_frame(cx);
-        // CVT3D 控制臂：R/D 参数单元与 clip/body/rings 开关可见。
-        assert!(window.find("sfrt-clip").visible());
-        assert!(window.find("sfrt-body").visible());
+        // CVT3D 控制臂：R/D 参数单元（带上/下箭头步进）与 Rings 开关可见；clip/body 开关已移除。
+        assert!(window.find("sfrt-step-0-inc").visible());
         assert!(window.find("sfrt-rings").visible());
     });
 }

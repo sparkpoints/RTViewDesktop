@@ -51,6 +51,11 @@ impl SdfGrid {
         let (lox, loy, lres, lw, lh) = layers.grid();
         for k in 0..nz {
             let zc = oz + (k as f64 + 0.5) * RES;
+            // 仅在轮廓 z 范围 [minz, maxz] 内填充：首/末层之外不外扩，
+            // 避免 SDF 网格在 z 极部超出真实 GTV（NACVT 球 z 向越界的根源）。
+            if zc < minz - 1e-9 || zc > maxz + 1e-9 {
+                continue;
+            }
             let Some(z_layer) = nearest_z(&zs, zc) else {
                 continue;
             };
@@ -304,7 +309,7 @@ mod tests {
         let layers = box_layers();
         let grid = SdfGrid::from_layers(&layers);
         // 40×40×20 盒：中心 (20,20,10) 理论最小距离 = 10mm（z 半厚）；
-        // z 容差填充（z_tol=1.5mm 外扩）+ 中心到背景中心量化 → 实测 ≈12。
+        // z 填充钳制在 [0,20] 内，背景最近于 z=−0.5/20.5 → 实测 ≈10。
         let d = grid.sdf_at([20.0, 20.0, 10.0]);
         assert!(d >= 9.0 && d <= 13.0, "center sdf {d}");
     }
@@ -345,10 +350,11 @@ mod tests {
         ];
         let layers = RoiLayers::from_contours(&contours);
         let grid = SdfGrid::from_layers(&layers);
-        // z=−4.5（距最近层 4.5 > 4.08）不填充；z=−3.5（3.5 ≤ 4.08）填充。
+        // z 填充钳制在轮廓范围 [0,8]：z=−4.5 / z=−3.5 / z=11.5 均在范围外 → 不填充。
         assert_eq!(grid.sdf_at([10.0, 10.0, -4.5]), 0.0);
-        assert!(grid.sdf_at([10.0, 10.0, -3.5]) > 0.0);
-        // 中间 z=4（距两层各 4 ≤ 4.08）填充（断层间隙连续）。
+        assert_eq!(grid.sdf_at([10.0, 10.0, -3.5]), 0.0);
+        assert_eq!(grid.sdf_at([10.0, 10.0, 11.5]), 0.0);
+        // 中间 z=4（在 [0,8] 内，距两层各 4 ≤ 4.08）填充（断层间隙连续）。
         assert!(grid.sdf_at([10.0, 10.0, 4.0]) > 0.0);
     }
 }

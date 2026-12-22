@@ -59,8 +59,9 @@ const AXES: [usize; 3] = [2, 1, 0];
 /// DVH 曲线流渲染通知的最大频率：批量计算期间按 100ms 节流，避免逐曲线全量重算绘图。
 const CURVE_NOTIFY_INTERVAL: Duration = Duration::from_millis(100);
 
-/// SFRT 参数输入默认值：Lattice R/D、SCART 数值、Tomo 半径/层间距/厚度/margin/体积比、环距离。
-const SFRT_INPUT_DEFAULTS: [&str; 9] = ["5", "7.5", "3", "5", "2.5", "1", "2", "0.05", "2,4"];
+/// SFRT 参数输入默认值：Lattice R/D（7.5/30）、SCART 数值、Tomo 半径/层间距/厚度/margin/体积比；
+/// 索引 8（环距离）已停用——Rings 固定使用 5/15/30mm。
+const SFRT_INPUT_DEFAULTS: [&str; 9] = ["7.5", "30", "3", "5", "2.5", "1", "2", "0.05", "2,4"];
 
 /// SFRT 新生成 ROI 的调色板（按生成顺序循环取色）。
 const SFRT_COLORS: [[u8; 3]; 6] = [
@@ -775,11 +776,11 @@ pub struct Desktop {
     objects: Vec<RtObjectInfo>,
     selection: RtSelection,
     rois: Vec<RoiView>,
-    /// SFRT 模块：目标 ROI（None 时跟随树选择/首个 ROI）、算法、body/rings 开关与生成中标记。
+    /// SFRT 模块：目标 ROI（None 时跟随树选择/首个 ROI）、算法、GenerateRing 开关与生成中标记。
     sfrt_roi: Option<RoiId>,
     sfrt_algorithm: SfRtAlgorithm,
-    sfrt_body: bool,
-    sfrt_rings: bool,
+    /// Rings：开启时生成等值环（5/15/30mm）+ GTV-Vertex（body）+ NT1。
+    sfrt_generate_ring: bool,
     sfrt_generating: bool,
     /// 本会话 SFRT 生成的 ROI id（按生成顺序；模块末尾结果列表展示，删除后清理）。
     sfrt_roi_ids: Vec<RoiId>,
@@ -1456,16 +1457,12 @@ impl Desktop {
             selection: RtSelection::default(),
             rois: Vec::new(),
             sfrt_roi: None,
-            sfrt_algorithm: SfRtAlgorithm::Lattice {
-                pattern: LatticePattern::Scp,
-                radius: 5.0,
-                spacing: 7.5,
-                offset: [0.0; 3],
-                rotation_deg: [0.0; 3],
+            sfrt_algorithm: SfRtAlgorithm::Cvt3D {
+                radius: 7.5,
+                spacing: 30.0,
                 clip: true,
             },
-            sfrt_body: true,
-            sfrt_rings: false,
+            sfrt_generate_ring: false,
             sfrt_generating: false,
             sfrt_roi_ids: Vec::new(),
             sfrt_inputs,
@@ -4103,20 +4100,20 @@ impl Desktop {
         match &self.sfrt_algorithm {
             SfRtAlgorithm::Lattice { .. } => {
                 controls = controls
-                    .child(self.sfrt_param_cell(0, "球半径 R", "mm"))
-                    .child(self.sfrt_param_cell(1, "间距 D", "mm"))
+                    .child(self.sfrt_param_cell(cx, 0, "球半径 R", "mm"))
+                    .child(self.sfrt_param_cell(cx, 1, "间距 D", "mm"))
                     .child(self.sfrt_sphere_controls(cx));
             }
             SfRtAlgorithm::Cvt3D { .. } => {
                 controls = controls
-                    .child(self.sfrt_param_cell(0, "球半径 R", "mm"))
-                    .child(self.sfrt_param_cell(1, "间距 D", "mm"))
+                    .child(self.sfrt_param_cell(cx, 0, "球半径 R", "mm"))
+                    .child(self.sfrt_param_cell(cx, 1, "间距 D", "mm"))
                     .child(self.sfrt_sphere_controls(cx));
             }
             // NACVT 的 R/D 由内部物理自适应（§6.1），GUI 仅提供可选目标体积比。
             SfRtAlgorithm::Nacvt { .. } => {
                 controls = controls
-                    .child(self.sfrt_param_cell(7, "目标体积比", "0–1 · 留空自适应"))
+                    .child(self.sfrt_param_cell(cx, 7, "目标体积比", "0–1 · 留空自适应"))
                     .child(self.sfrt_sphere_controls(cx));
             }
             SfRtAlgorithm::Sfrto { .. } => {
@@ -4134,7 +4131,7 @@ impl Desktop {
                 };
                 let mode_owner = cx.entity().downgrade();
                 controls = controls
-                    .child(self.sfrt_param_cell(2, name, unit))
+                    .child(self.sfrt_param_cell(cx, 2, name, unit))
                     .child(
                         div()
                             .flex()
@@ -4211,11 +4208,11 @@ impl Desktop {
             }
             SfRtAlgorithm::TomoDisk { .. } => {
                 controls = controls
-                    .child(self.sfrt_param_cell(3, "盘半径", "mm"))
-                    .child(self.sfrt_param_cell(4, "层间距", "mm"))
-                    .child(self.sfrt_param_cell(5, "盘厚度", "mm"))
-                    .child(self.sfrt_param_cell(6, "边界 Margin", "mm"))
-                    .child(self.sfrt_param_cell(7, "体积比", "0–1"));
+                    .child(self.sfrt_param_cell(cx, 3, "盘半径", "mm"))
+                    .child(self.sfrt_param_cell(cx, 4, "层间距", "mm"))
+                    .child(self.sfrt_param_cell(cx, 5, "盘厚度", "mm"))
+                    .child(self.sfrt_param_cell(cx, 6, "边界 Margin", "mm"))
+                    .child(self.sfrt_param_cell(cx, 7, "体积比", "0–1"));
             }
         }
         view = view.child(controls);
@@ -4339,15 +4336,24 @@ impl Desktop {
     }
 
     /// 单个 SFRT 参数输入单元：标签固定宽右对齐 + 输入框 + 单位固定宽，网格对齐。
+    /// 索引 0（球半径 R）/1（间距 D）：加宽输入框 + 上下箭头纵向叠放步进控件（步长 0.5 / 5.0 mm）。
     fn sfrt_param_cell(
         &self,
+        cx: &mut Context<Self>,
         index: usize,
         name: &'static str,
         unit: &'static str,
     ) -> impl IntoElement {
         let labels = self.s();
         let disabled = !self.sfrt_interactive();
-        div()
+        // R/D 加宽输入框并附上下箭头步进控件；其余参数保持标准宽度。
+        let step = match index {
+            0 => Some(0.5),
+            1 => Some(5.0),
+            _ => None,
+        };
+        let input_width = if step.is_some() { 88. } else { 64. };
+        let mut cell = div()
             .flex()
             .items_center()
             .gap_1()
@@ -4362,32 +4368,59 @@ impl Desktop {
             .child(
                 Input::new(&self.sfrt_inputs[index])
                     .small()
-                    .w(px(64.))
+                    .w(px(input_width))
                     .disabled(disabled),
-            )
-            .child(
-                div()
-                    .w(px(56.))
-                    .text_xs()
-                    .text_color(rgb(0x6b7a8a))
-                    .flex_none()
-                    .child(unit),
-            )
+            );
+        if let Some(step) = step {
+            // 上下箭头纵向叠放（▲ 增 / ▼ 减），点击写回输入框。
+            let mut arrows = div().flex().flex_col().gap_1().flex_none();
+            for (delta, glyph) in [(step, "▲"), (-step, "▼")] {
+                arrows = arrows.child(
+                    button(
+                        format!(
+                            "sfrt-step-{index}-{}",
+                            if delta > 0.0 { "inc" } else { "dec" }
+                        ),
+                        glyph,
+                        false,
+                    )
+                    .w(px(24.))
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let current = this.sfrt_inputs[index]
+                            .read(cx)
+                            .value()
+                            .parse::<f64>()
+                            .unwrap_or(0.0);
+                        let next = current + delta;
+                        this.sfrt_inputs[index].update(cx, |input, cx| {
+                            input.set_value(format!("{next}"), window, cx);
+                        });
+                        cx.notify();
+                    })),
+                );
+            }
+            cell = cell.child(arrows);
+        }
+        cell.child(
+            div()
+                .w(px(56.))
+                .text_xs()
+                .text_color(rgb(0x6b7a8a))
+                .flex_none()
+                .child(unit),
+        )
     }
 
-    /// 球类算法（Lattice/CVT3D/NACVT/SFRTO）共用开关组：裁剪至 ROI / body 环 / 等值环 + 环距离输入。
+    /// 球类算法（Lattice/CVT3D/NACVT/SFRTO）共用开关：Rings——
+    /// 开启时生成等值环（5/15/30mm）+ GTV-Vertex（body）+ NT1。
     fn sfrt_sphere_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let interactive = self.sfrt_interactive();
-        let clip = match &self.sfrt_algorithm {
-            SfRtAlgorithm::Lattice { clip, .. }
-            | SfRtAlgorithm::Cvt3D { clip, .. }
-            | SfRtAlgorithm::Nacvt { clip, .. }
-            | SfRtAlgorithm::Sfrto { clip } => *clip,
-            _ => false,
-        };
-        // 开关组：标签固定宽右对齐 + 开关按钮，紧凑垂直排布（与参数单元对齐）。
-        let mut controls = div().flex().flex_col().gap_1();
-        controls = controls
+        // 开关组：标签固定宽右对齐 + 开关按钮（与参数单元对齐）。
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
             .child(
                 div()
                     .flex()
@@ -4399,88 +4432,27 @@ impl Desktop {
                             .text_sm()
                             .text_right()
                             .flex_none()
-                            .child(self.s().text("裁剪至 ROI")),
-                    )
-                    .child(
-                        button("sfrt-clip", if clip { "开" } else { "关" }, clip)
-                            .w(px(130.))
-                            .disabled(!interactive)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sfrt_toggle_clip();
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .w(px(72.))
-                            .text_sm()
-                            .text_right()
-                            .flex_none()
-                            .child(self.s().text("body 环")),
-                    )
-                    .child(
-                        button(
-                            "sfrt-body",
-                            if self.sfrt_body { "开" } else { "关" },
-                            self.sfrt_body,
-                        )
-                        .w(px(130.))
-                        .disabled(!interactive)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sfrt_body = !this.sfrt_body;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .w(px(72.))
-                            .text_sm()
-                            .text_right()
-                            .flex_none()
-                            .child(self.s().text("等值环")),
+                            .child(self.s().text("Rings")),
                     )
                     .child(
                         button(
                             "sfrt-rings",
-                            if self.sfrt_rings { "开" } else { "关" },
-                            self.sfrt_rings,
+                            if self.sfrt_generate_ring {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                            self.sfrt_generate_ring,
                         )
                         .w(px(130.))
                         .disabled(!interactive)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.sfrt_rings = !this.sfrt_rings;
+                            this.sfrt_generate_ring = !this.sfrt_generate_ring;
                             cx.notify();
                         })),
                     ),
-            );
-        // 环距离（逗号分隔正数，mm）：仅等值环开启时显示。
-        if self.sfrt_rings {
-            controls = controls.child(self.sfrt_param_cell(8, "环距离", "mm · 逗号分隔"));
-        }
-        controls.into_any_element()
-    }
-
-    /// 切换当前球类算法的 clip 开关（Lattice/CVT3D/NACVT/SFRTO 共用）。
-    fn sfrt_toggle_clip(&mut self) {
-        match &mut self.sfrt_algorithm {
-            SfRtAlgorithm::Lattice { clip, .. }
-            | SfRtAlgorithm::Cvt3D { clip, .. }
-            | SfRtAlgorithm::Nacvt { clip, .. }
-            | SfRtAlgorithm::Sfrto { clip } => *clip = !*clip,
-            _ => {}
-        }
+            )
+            .into_any_element()
     }
 
     /// SFRT 目标 ROI 候选：名称含 GTV/CTV/PTV（不区分大小写）的靶区类结构。
@@ -4502,6 +4474,15 @@ impl Desktop {
                     .and_then(|id| self.rois.iter().find(|roi| roi.id == *id))
             })
             .or_else(|| self.sfrt_target_rois().first().copied())
+    }
+
+    /// SFRT 患者体轮廓 ROI（名称含 BODY/EXTERNAL/PATIENT，不区分大小写）：
+    /// 用于 NT1 = body − 球 − 全部环；未命中时 NT1 不生成。
+    fn sfrt_body_roi(&self) -> Option<&RoiView> {
+        self.rois.iter().find(|roi| {
+            let upper = roi.name.to_uppercase();
+            upper.contains("BODY") || upper.contains("EXTERNAL") || upper.contains("PATIENT")
+        })
     }
 
     /// 读取并校验 SFRT 参数输入；失败时写状态栏并返回 None。
@@ -4618,30 +4599,6 @@ impl Desktop {
         }
     }
 
-    /// 解析环距离输入：逗号分隔正数（mm）；空输入回退默认 2/4 mm，非法项拒绝生成。
-    fn sfrt_ring_distances(&mut self, cx: &mut Context<Self>) -> Option<Vec<f64>> {
-        let text = self.sfrt_inputs[8].read(cx).value().to_string();
-        let parts: Vec<&str> = text
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.is_empty() {
-            return Some(vec![2.0, 4.0]);
-        }
-        let mut distances = Vec::with_capacity(parts.len());
-        for part in parts {
-            match part.parse::<f64>() {
-                Ok(value) if value.is_finite() && value > 0. => distances.push(value),
-                _ => {
-                    self.status = "环距离必须是逗号分隔的正数（如 2,4）".into();
-                    return None;
-                }
-            }
-        }
-        Some(distances)
-    }
-
     /// SFRT 生成：由目标 ROI 与参数构建请求，提交后台 lane 10。
     fn create_sfrt(&mut self, cx: &mut Context<Self>) {
         if self.loading || self.sfrt_generating {
@@ -4678,17 +4635,12 @@ impl Desktop {
             cx.notify();
             return;
         };
-        let rings = if self.sfrt_rings {
-            match self.sfrt_ring_distances(cx) {
-                Some(distances) => Some(RingsConfig {
-                    prefix: "ring".into(),
-                    distances,
-                }),
-                None => {
-                    cx.notify();
-                    return;
-                }
-            }
+        // Rings：等值环距离固定 5/15/30mm（与原 Python rings_config 一致）。
+        let rings = if self.sfrt_generate_ring {
+            Some(RingsConfig {
+                prefix: "ring".into(),
+                distances: vec![5.0, 15.0, 30.0],
+            })
         } else {
             None
         };
@@ -4701,11 +4653,17 @@ impl Desktop {
         let ct_z: Vec<f64> = (0..data.slice_count)
             .map(|i| data.origin.2 + i as f64 * data.pixel_spacing.2 * slice_dir.2)
             .collect();
+        // 患者体轮廓（NT1 = body−球−全部环 的裁剪边界）：按名称自动检测，未命中则 NT1 为空。
+        let body_roi = self
+            .sfrt_body_roi()
+            .and_then(|roi| data.roi(&roi.id))
+            .map(RoiInput::from_dicom);
         let request = SfRtRequest {
             roi: RoiInput::from_dicom(&dicom_roi),
             algorithm,
             rings,
-            body: self.sfrt_body,
+            body: self.sfrt_generate_ring,
+            body_roi,
             ct_z,
         };
         let revision = data.content_revision.clone();

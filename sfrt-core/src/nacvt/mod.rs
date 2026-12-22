@@ -12,10 +12,15 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
 use std::sync::atomic::AtomicBool;
 
-const L2_R_MIN: f64 = 3.5;
+/// L2 fringe 球半径下限（mm）：与分档 r_min 统一收窄，避免小球变异性过大。
+const L2_R_MIN: f64 = 5.0;
 const L2_GREEDY_MAX: usize = 50;
 const L2_FAIL_LIMIT: usize = 15;
 const L2_CAND_CAP: usize = 800;
+/// containment 安全裕量（mm）：吸收 chamfer/插值网格误差，保证球面不贴边/不越界。
+const CONTAIN_MARGIN: f64 = 0.5;
+/// Lloyd 单轮最大位移（mm）：防止质心跳变导致球冲出 ROI 或分布振荡。
+const LLOYD_MAX_STEP: f64 = 2.0;
 
 /// NACVT 参数（GUI 预设仅作初始参考；R/D 由 §6.1 物理推导自适应）。
 #[derive(Clone, Debug)]
@@ -60,6 +65,9 @@ pub struct NacvtResult {
     pub mean_r: f64,
     /// 几何峰谷比代理。
     pub gpvdr: f64,
+    /// 最大越界量（mm，原始 GTV 1mm SDF 口径，max(0, r−sdf)）。
+    /// 正常路径下恒为 0（containment 不变量）；>0 即回归哨兵，提示闸门失效。
+    pub max_protrusion: f64,
 }
 
 /// 体积分档配置（§6.1）。
@@ -80,7 +88,7 @@ fn classify(v_cc: f64) -> ClassCfg {
             eta_mid: 0.015,
             eta_upper: 0.12,
             overlap: 0.90,
-            r_min: 3.5,
+            r_min: 5.0,
             r_max: 10.0,
             is_medium: false,
         }
@@ -90,8 +98,8 @@ fn classify(v_cc: f64) -> ClassCfg {
             eta_mid: 0.035,
             eta_upper: 0.08,
             overlap: 0.95,
-            r_min: 4.0,
-            r_max: 8.0,
+            r_min: 5.0,
+            r_max: 10.0,
             is_medium: true,
         }
     } else {
@@ -101,7 +109,7 @@ fn classify(v_cc: f64) -> ClassCfg {
             eta_upper: 0.05,
             overlap: 0.95,
             r_min: 5.0,
-            r_max: 12.0,
+            r_max: 10.0,
             is_medium: false,
         }
     }
@@ -250,6 +258,9 @@ pub fn generate(
     let d_char = (6.0 * v / std::f64::consts::PI).cbrt() * 10.0;
     let d_gap_tol = 0.5 * d_char;
     let mut e_prev = f64::INFINITY;
+    // best-so-far：记录迭代中能量最低的状态，循环结束后回退，避免末轮加/删球劣化分布。
+    let mut best_e = f64::INFINITY;
+    let mut best_spheres = spheres.clone();
     for it in 0..p.iterations {
         crate::check_cancel(cancel)?;
         let ratio = sphere_volume_sum(&spheres) / v;
@@ -257,7 +268,15 @@ pub fn generate(
         let d_max = max_pair_dist(&spheres);
         let gap = (d_max - d_gap_tol).max(0.0) / 10.0;
         let e = alpha * (ratio - eta_l1).abs() + beta / gpvdr.max(1e-9) + gamma * gap;
-        if it > 20 && (e - e_prev).abs() < 0.003 {
+        if e < best_e {
+            best_e = e;
+            best_spheres = spheres.clone();
+        }
+        // 收敛判据：能量平台期，或体积比达标且无间隙（早停，省迭代）。
+        if it > 20
+            && ((e - e_prev).abs() < 0.003
+                || ((ratio - eta_l1).abs() <= 0.05 * eta_l1 && gap <= 1e-9))
+        {
             break;
         }
         e_prev = e;
@@ -281,34 +300,47 @@ pub fn generate(
                     }
                 }
             }
-            // 删球：ratio 超上界且多于 n_min。
+            // 删球：ratio 超上界且多于 n_min——删体积最大者（同体积取 sdf 最小），而非简单删末位。
             if ratio > 1.1 * eta_upper && spheres.len() > 3 {
-                spheres.pop();
+                let idx = worst_removal_index(&spheres, &grid);
+                spheres.remove(idx);
             }
         }
         // Lloyd 重定心。
         lloyd(&mut spheres, &active, &mut rng);
-        // SDF 投影：不足则向 GTV 质心推入，仍不足缩半径。
+        // SDF 投影：不足则沿 SDF 梯度（内法向，退化时回退质心）推入，仍不足缩半径。
         let centroid = grid.centroid();
         for s in &mut spheres {
             let sd = grid.sdf_at([s.x, s.y, s.z]);
             let min_req = s.r + p.penumbra_cushion;
             if sd < min_req {
-                let dir = dir_to([s.x, s.y, s.z], centroid);
+                let dir = push_dir(&grid, [s.x, s.y, s.z], centroid);
                 let push = 1.2 * (min_req - sd);
                 s.x += dir[0] * push;
                 s.y += dir[1] * push;
                 s.z += dir[2] * push;
                 let sd2 = grid.sdf_at([s.x, s.y, s.z]);
                 if sd2 < min_req {
-                    s.r = r_min.max(sd2 * 0.90);
+                    // 上限 0.95·sdf：宁小勿越界；r_min 放不下时让位（闸门 1 r_floor 剔除兜底）。
+                    s.r = r_min.max(sd2 * 0.90).min(sd2 * 0.95);
                 }
             }
         }
     }
+    // 末态劣于迭代中最优状态时回退（末轮加/删球可能临时抬高能量）。
+    {
+        let ratio = sphere_volume_sum(&spheres) / v;
+        let gpvdr = gpvdr_value(&spheres, p.sigma_p);
+        let d_max = max_pair_dist(&spheres);
+        let gap = (d_max - d_gap_tol).max(0.0) / 10.0;
+        let final_e = alpha * (ratio - eta_l1).abs() + beta / gpvdr.max(1e-9) + gamma * gap;
+        if final_e > best_e {
+            spheres = best_spheres;
+        }
+    }
 
     // L1 后处理（§6.5 四道闸门）。
-    let spheres = l1_hard_sdf_gate(spheres, &grid, r_min);
+    let spheres = l1_hard_sdf_gate(spheres, &grid, r_min, CONTAIN_MARGIN);
     let spheres = overlap_gate(spheres, work, overlap_threshold, cancel)?;
     let spheres = dmin_dedup(spheres, &grid, v, p.sigma_p);
     let spheres = compensate_growth(
@@ -316,7 +348,28 @@ pub fn generate(
     )?;
 
     // L2 边缘球（§6.6）。
-    let spheres = l2_fringe(spheres, &voxels, v, eta_mid, l2_r_max, cancel)?;
+    let spheres = l2_fringe(
+        spheres,
+        &voxels,
+        v,
+        eta_mid,
+        l2_r_max,
+        CONTAIN_MARGIN,
+        cancel,
+    )?;
+
+    // 原始 GTV SDF（闭运算触发时构建）：最终 containment 闸门 + 可观测指标共用。
+    let grid_orig = if closed.is_some() {
+        Some(SdfGrid::from_layers(layers))
+    } else {
+        None
+    };
+    // 最终 containment 闸门：闭运算后 work ⊋ layers（凹区填充不属于原始 GTV），
+    // 对原始 layers 复验，越界球推送/收缩或剔除。
+    let spheres = match &grid_orig {
+        Some(g) => final_containment_gate(spheres, g, r_min, CONTAIN_MARGIN),
+        None => spheres,
+    };
 
     crate::check_cancel(cancel)?;
     let n = spheres.len();
@@ -328,40 +381,47 @@ pub fn generate(
     };
     let gpvdr = gpvdr_value(&spheres, p.sigma_p);
     let cqs = compute_cqs(&spheres, &grid, &voxels, v, p.sigma_p, d_char);
+    // 可观测指标：相对原始 GTV 的最大越界量（无闭运算时以 work 网格为参照）。
+    let metric_grid = grid_orig.as_ref().unwrap_or(&grid);
+    let max_protrusion = spheres
+        .iter()
+        .map(|s| (s.r - metric_grid.sdf_at([s.x, s.y, s.z])).max(0.0))
+        .fold(0.0_f64, f64::max);
     Ok(NacvtResult {
         spheres,
         cqs,
         volume_ratio,
         mean_r,
         gpvdr,
+        max_protrusion,
     })
 }
 
-/// 闸门 1（§6.5.1）：硬 SDF 校验 + 最小体积门。
-fn l1_hard_sdf_gate(spheres: Vec<Sphere>, grid: &SdfGrid, r_min: f64) -> Vec<Sphere> {
+/// 闸门 1（§6.5.1）：硬 SDF 校验（含 containment 裕量）+ 最小体积门。
+fn l1_hard_sdf_gate(spheres: Vec<Sphere>, grid: &SdfGrid, r_min: f64, margin: f64) -> Vec<Sphere> {
     let centroid = grid.centroid();
     let mut kept = Vec::new();
     for mut s in spheres {
         let sd = grid.sdf_at([s.x, s.y, s.z]);
-        if sd >= s.r {
+        if sd >= s.r + margin {
             kept.push(s);
             continue;
         }
-        // 收缩到 0.92·sdf（≥ r_min 则保留）。
-        let shrunk = 0.92 * sd;
+        // 收缩到 0.92·sdf − margin（≥ r_min 则保留）。
+        let shrunk = 0.92 * sd - margin;
         if shrunk >= r_min {
             s.r = shrunk;
             kept.push(s);
             continue;
         }
-        // 向内平移 1.5·(r−sdf) 再验；仍失败剔除。
-        let dir = dir_to([s.x, s.y, s.z], centroid);
+        // 沿梯度方向向内平移 1.5·(r−sdf) 再验；仍失败剔除。
+        let dir = push_dir(&grid, [s.x, s.y, s.z], centroid);
         let push = 1.5 * (s.r - sd);
         s.x += dir[0] * push;
         s.y += dir[1] * push;
         s.z += dir[2] * push;
         let sd2 = grid.sdf_at([s.x, s.y, s.z]);
-        if sd2 >= s.r {
+        if sd2 >= s.r + margin {
             kept.push(s);
         }
     }
@@ -545,6 +605,7 @@ fn l2_fringe(
     v: f64,
     eta_mid: f64,
     l2_r_max: f64,
+    margin: f64,
     cancel: &AtomicBool,
 ) -> Result<Vec<Sphere>, rtview_core::CoreError> {
     let l1_vtv = sphere_volume_sum(&spheres);
@@ -583,8 +644,8 @@ fn l2_fringe(
         }
         let Some((_, pos, sdf)) = best else { break };
         let l2_r = (0.85 * sdf).clamp(L2_R_MIN, l2_r_max);
-        // §6.6：对 L1 表面间隙 ≥ l2_r + 1mm；对 L2 表面间隙 ≥ 1mm；sdf ≥ l2_r。
-        let ok = sdf >= l2_r
+        // §6.6：对 L1 表面间隙 ≥ l2_r + 1mm；对 L2 表面间隙 ≥ 1mm；sdf ≥ l2_r + margin。
+        let ok = sdf >= l2_r + margin
             && kept
                 .iter()
                 .all(|s| sphere_dist_to(s, pos) - s.r - l2_r >= l2_r + 1.0)
@@ -606,6 +667,56 @@ fn l2_fringe(
     }
     kept.extend(l2);
     Ok(kept)
+}
+
+/// 最终 containment 闸门：闭运算后 work ⊋ layers（凹区填充部分不属于原始 GTV），
+/// 对原始 layers 的 SDF 复验每球；越界球先沿梯度向内推送以恢复覆盖，
+/// 推送失败再收缩到 sdf−margin（≥ r_floor 保留，否则剔除）。
+fn final_containment_gate(
+    spheres: Vec<Sphere>,
+    grid_orig: &SdfGrid,
+    r_min: f64,
+    margin: f64,
+) -> Vec<Sphere> {
+    let centroid = grid_orig.centroid();
+    let r_floor = r_min * 0.9_f64.cbrt();
+    let mut kept = Vec::new();
+    for mut s in spheres {
+        let mut sd = grid_orig.sdf_at([s.x, s.y, s.z]);
+        // 向内推送（梯度方向，退化时回退质心）：仅当推送使 sdf 严格变差才停，
+        // 平坦背景区（凹槽内 sdf 恒 0）允许继续推送以跨出凹区，至多 8 轮。
+        for _ in 0..8 {
+            if sd >= s.r + margin {
+                break;
+            }
+            let dir = push_dir(&grid_orig, [s.x, s.y, s.z], centroid);
+            let push = 1.2 * (s.r + margin - sd);
+            let np = [
+                s.x + dir[0] * push,
+                s.y + dir[1] * push,
+                s.z + dir[2] * push,
+            ];
+            let sd2 = grid_orig.sdf_at(np);
+            if sd2 < sd {
+                break; // 推送使 sdf 变差 → 停止，转收缩。
+            }
+            s.x = np[0];
+            s.y = np[1];
+            s.z = np[2];
+            sd = sd2;
+        }
+        if sd >= s.r + margin {
+            kept.push(s);
+            continue;
+        }
+        // 推送失败 → 收缩到 sdf−margin（≥ r_floor 保留，否则剔除）。
+        let shrunk = sd - margin;
+        if shrunk >= r_floor {
+            s.r = shrunk;
+            kept.push(s);
+        }
+    }
+    kept
 }
 
 /// CQS 复合质量评分（§6.7）：SRI/NGS/BCI/ISO/gPVDR/VVF 六项加权几何平均。
@@ -756,10 +867,21 @@ fn lloyd(spheres: &mut [Sphere], active: &[([f64; 3], f64)], rng: &mut StdRng) {
     for i in 0..spheres.len() {
         if counts[i] > 0 {
             let n = counts[i] as f64;
-            spheres[i].x = sums[i][0] / n;
-            spheres[i].y = sums[i][1] / n;
-            spheres[i].z = sums[i][2] / n;
+            let t = [sums[i][0] / n, sums[i][1] / n, sums[i][2] / n];
+            // 位移钳制：质心目标过远时按比例缩步长，防止球冲出 ROI 或分布振荡。
+            let d = sphere_dist_to(&spheres[i], t);
+            if d > LLOYD_MAX_STEP {
+                let scale = LLOYD_MAX_STEP / d;
+                spheres[i].x += (t[0] - spheres[i].x) * scale;
+                spheres[i].y += (t[1] - spheres[i].y) * scale;
+                spheres[i].z += (t[2] - spheres[i].z) * scale;
+            } else {
+                spheres[i].x = t[0];
+                spheres[i].y = t[1];
+                spheres[i].z = t[2];
+            }
         } else {
+            // 空簇随机重投：无目标点，不钳制。
             let v = active[rng.gen_range(0..active.len())];
             spheres[i].x = v.0[0];
             spheres[i].y = v.0[1];
@@ -850,6 +972,37 @@ fn dir_to(from: [f64; 3], to: [f64; 3]) -> [f64; 3] {
     }
 }
 
+/// 推送方向：SDF 梯度（内法向，远离最近背景）；梯度退化（|∇|≈0，如深背景区）时回退质心方向。
+fn push_dir(grid: &SdfGrid, p: [f64; 3], centroid: [f64; 3]) -> [f64; 3] {
+    const H: f64 = 1.0;
+    let gx = grid.sdf_at([p[0] + H, p[1], p[2]]) - grid.sdf_at([p[0] - H, p[1], p[2]]);
+    let gy = grid.sdf_at([p[0], p[1] + H, p[2]]) - grid.sdf_at([p[0], p[1] - H, p[2]]);
+    let gz = grid.sdf_at([p[0], p[1], p[2] + H]) - grid.sdf_at([p[0], p[1], p[2] - H]);
+    let len = (gx * gx + gy * gy + gz * gz).sqrt();
+    if len > 1e-6 {
+        [gx / len, gy / len, gz / len]
+    } else {
+        dir_to(p, centroid)
+    }
+}
+
+/// 体积超界时待删球索引：体积（r³）最大者，同体积取 sdf 最小（放置差）者。
+fn worst_removal_index(spheres: &[Sphere], grid: &SdfGrid) -> usize {
+    let max_vol = spheres.iter().map(|s| s.r.powi(3)).fold(f64::MIN, f64::max);
+    let mut best = 0;
+    let mut best_sdf = f64::INFINITY;
+    for (i, s) in spheres.iter().enumerate() {
+        if s.r.powi(3) >= max_vol - 1e-9 {
+            let sd = grid.sdf_at([s.x, s.y, s.z]);
+            if sd < best_sdf {
+                best_sdf = sd;
+                best = i;
+            }
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,6 +1022,28 @@ mod tests {
                 })
                 .collect();
             contours.push(pts);
+        }
+        RoiLayers::from_contours(&contours)
+    }
+
+    /// U 形凹 ROI：120×100×H mm，顶部开槽 40×50。
+    /// H=30（2mm 层）→ 300cc（Medium，触发闭运算）；H=24（8mm 层）→ 240cc。
+    fn u_shape_layers(z_step: f64) -> RoiLayers {
+        let mut contours = Vec::new();
+        let mut z = 0.0;
+        while z <= 30.0 + 1e-9 {
+            let pts = vec![
+                [0.0, 0.0, z],
+                [120.0, 0.0, z],
+                [120.0, 100.0, z],
+                [80.0, 100.0, z],
+                [80.0, 50.0, z],
+                [40.0, 50.0, z],
+                [40.0, 100.0, z],
+                [0.0, 100.0, z],
+            ];
+            contours.push(pts);
+            z += z_step;
         }
         RoiLayers::from_contours(&contours)
     }
@@ -899,7 +1074,8 @@ mod tests {
         };
         let out = generate(&layers, &p, &cancel).unwrap();
         assert!(!out.spheres.is_empty());
-        // 球心落在 ROI 内（闸门后）。
+        let grid_orig = SdfGrid::from_layers(&layers);
+        // 球心落在 ROI 内（闸门后），且整球收于原始 GTV。
         for s in &out.spheres {
             assert!(
                 layers.contains_point([s.x, s.y, s.z]),
@@ -907,11 +1083,23 @@ mod tests {
                 [s.x, s.y, s.z],
                 s.r
             );
+            let sd = grid_orig.sdf_at([s.x, s.y, s.z]);
+            assert!(
+                sd >= s.r,
+                "sphere exceeds original GTV: center sdf {sd} < r {}",
+                s.r
+            );
             assert!(s.r >= 1.0 && s.r <= 12.0, "radius {} out of range", s.r);
         }
         // 体积比有界（补偿生长/裁剪后 ≤ 0.3）。
         assert!(out.volume_ratio <= 0.3, "ratio {}", out.volume_ratio);
         assert!(out.cqs >= 0.0 && out.cqs <= 1.0);
+        // containment 不变量哨兵：闸门后最大越界量应为 0。
+        assert!(
+            out.max_protrusion <= 1e-9,
+            "max_protrusion {} > 0",
+            out.max_protrusion
+        );
     }
 
     #[test]
@@ -972,6 +1160,58 @@ mod tests {
         match generate(&layers, &p, &cancel) {
             Ok(out) => assert!(out.spheres.len() <= 3),
             Err(_) => {}
+        }
+    }
+
+    #[test]
+    fn concave_gtv_contained_in_original() {
+        // U 形凹 GTV（300cc → Medium 触发闭运算）：最终 containment 闸门后，
+        // 所有球必须收于原始 GTV（而非闭运算 work 区域），seed 扫描验证稳健性。
+        let layers = u_shape_layers(2.0);
+        let grid_orig = SdfGrid::from_layers(&layers);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        for seed in 0..5 {
+            let p = NacvtParams {
+                iterations: 30,
+                seed,
+                ..Default::default()
+            };
+            let out = generate(&layers, &p, &cancel).unwrap();
+            assert!(!out.spheres.is_empty(), "seed {seed}: 未生成球");
+            for s in &out.spheres {
+                let sd = grid_orig.sdf_at([s.x, s.y, s.z]);
+                assert!(
+                    sd >= s.r,
+                    "seed {seed}: sphere exceeds original GTV: center sdf {sd} < r {}",
+                    s.r
+                );
+            }
+            assert!(
+                out.max_protrusion <= 1e-9,
+                "seed {seed}: max_protrusion {} > 0",
+                out.max_protrusion
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_z_centers_within_contour_range() {
+        // 8mm 层距：z 填充钳制在 [minz, maxz]，球心不得超出轮廓 z 范围。
+        let layers = u_shape_layers(8.0);
+        let [_, _, _, _, minz, maxz] = layers.bounds();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let p = NacvtParams {
+            iterations: 30,
+            ..Default::default()
+        };
+        let out = generate(&layers, &p, &cancel).unwrap();
+        assert!(!out.spheres.is_empty());
+        for s in &out.spheres {
+            assert!(
+                s.z >= minz - 0.5 && s.z <= maxz + 0.5,
+                "sphere z {} outside contour range [{minz}, {maxz}]",
+                s.z
+            );
         }
     }
 }

@@ -140,7 +140,10 @@ pub struct SfRtStats {
 pub struct SfRtResult {
     pub spheres: Vec<Sphere>,
     pub main: Vec<Contour>,
+    /// GTV − 球（峰谷避让结构）。
     pub body: Vec<Contour>,
+    /// NT1 = 患者 body − 球 − 全部环（需 body_roi；正常组织区）。
+    pub nt1: Vec<Contour>,
     pub rings: Vec<RingSet>,
     pub stats: SfRtStats,
 }
@@ -188,9 +191,12 @@ impl SfRtResult {
             push(
                 &mut out,
                 &mut number,
-                format!("{base_name}_body"),
+                format!("{base_name}_GTV-Vertex"),
                 &self.body,
             );
+        }
+        if !self.nt1.is_empty() {
+            push(&mut out, &mut number, format!("{base_name}_NT1"), &self.nt1);
         }
         for ring in &self.rings {
             push(
@@ -231,15 +237,21 @@ pub fn run(req: &SfRtRequest, cancel: &AtomicBool) -> Result<SfRtResult, rtview_
             res.main =
                 contour::rasterize_spheres(&spheres, &layers, *clip, &req.ct_z, 0.5, cancel)?;
             if req.body || req.rings.is_some() {
-                let (body, rings) = contour::rings_and_body(
+                let body_layers = req
+                    .body_roi
+                    .as_ref()
+                    .map(|b| RoiLayers::from_contours(&b.contours));
+                let (body, rings, nt1) = contour::rings_and_body(
                     &spheres,
                     &layers,
                     req.rings.as_ref(),
                     req.body,
+                    body_layers.as_ref(),
                     cancel,
                 )?;
                 res.body = body;
                 res.rings = rings;
+                res.nt1 = nt1;
             }
             fill_stats(&mut res, &layers, *radius, *spacing);
             res
@@ -285,15 +297,21 @@ pub fn run(req: &SfRtRequest, cancel: &AtomicBool) -> Result<SfRtResult, rtview_
             res.main =
                 contour::rasterize_spheres(&res.spheres, &layers, *clip, &req.ct_z, 0.5, cancel)?;
             if req.body || req.rings.is_some() {
-                let (body, rings) = contour::rings_and_body(
+                let body_layers = req
+                    .body_roi
+                    .as_ref()
+                    .map(|b| RoiLayers::from_contours(&b.contours));
+                let (body, rings, nt1) = contour::rings_and_body(
                     &res.spheres,
                     &layers,
                     req.rings.as_ref(),
                     req.body,
+                    body_layers.as_ref(),
                     cancel,
                 )?;
                 res.body = body;
                 res.rings = rings;
+                res.nt1 = nt1;
             }
             fill_stats(&mut res, &layers, *radius, *spacing);
             res
@@ -315,15 +333,21 @@ pub fn run(req: &SfRtRequest, cancel: &AtomicBool) -> Result<SfRtResult, rtview_
             res.main =
                 contour::rasterize_spheres(&res.spheres, &layers, *clip, &req.ct_z, 0.5, cancel)?;
             if req.body || req.rings.is_some() {
-                let (body, rings) = contour::rings_and_body(
+                let body_layers = req
+                    .body_roi
+                    .as_ref()
+                    .map(|b| RoiLayers::from_contours(&b.contours));
+                let (body, rings, nt1) = contour::rings_and_body(
                     &res.spheres,
                     &layers,
                     req.rings.as_ref(),
                     req.body,
+                    body_layers.as_ref(),
                     cancel,
                 )?;
                 res.body = body;
                 res.rings = rings;
+                res.nt1 = nt1;
             }
             res.stats.sphere_count = out.spheres.len();
             res.stats.mean_r = out.mean_r;
@@ -341,15 +365,21 @@ pub fn run(req: &SfRtRequest, cancel: &AtomicBool) -> Result<SfRtResult, rtview_
             res.main =
                 contour::rasterize_spheres(&res.spheres, &layers, *clip, &req.ct_z, 0.5, cancel)?;
             if req.body || req.rings.is_some() {
-                let (body, rings) = contour::rings_and_body(
+                let body_layers = req
+                    .body_roi
+                    .as_ref()
+                    .map(|b| RoiLayers::from_contours(&b.contours));
+                let (body, rings, nt1) = contour::rings_and_body(
                     &res.spheres,
                     &layers,
                     req.rings.as_ref(),
                     req.body,
+                    body_layers.as_ref(),
                     cancel,
                 )?;
                 res.body = body;
                 res.rings = rings;
+                res.nt1 = nt1;
             }
             fill_stats(&mut res, &layers, out.radius, out.spacing);
             res
@@ -366,6 +396,8 @@ pub struct SfRtRequest {
     pub algorithm: SfRtAlgorithm,
     pub rings: Option<RingsConfig>,
     pub body: bool,
+    /// 患者体轮廓（NAME 含 BODY/EXTERNAL/PATIENT）：用于 NT1 = body−球−全部环；None 时 NT1 为空。
+    pub body_roi: Option<RoiInput>,
     pub ct_z: Vec<f64>,
 }
 
